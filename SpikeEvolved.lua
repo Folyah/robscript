@@ -1,4 +1,4 @@
-local VERSION = "1.6.8"
+local VERSION = "1.6.9"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -508,7 +508,7 @@ conn(RunService.Heartbeat:Connect(function()
 	local M = IC.Match
 	local ok, bi = pcall(IC.BallInfo)
 	if not root or not M or not M.origin or not ok or type(bi) ~= "table" or not bi.live or not bi.traj then return end
-	if bi.toPlay ~= M.myTeam or bi.team ~= M.myTeam or (bi.touches or 0) < 1 or (bi.touches or 0) >= 3 or bi.lastHitter == char then return end
+	if bi.toPlay ~= M.myTeam or bi.team ~= M.myTeam or (bi.touches or 0) ~= 2 or bi.lastHitter == char then return end
 	if IC.GetMode() ~= "ground" or os.clock() - approachJumped < 1.2 then return end
 	local side = M.myTeam == 1 and 1 or -1
 	local tc = BallMath.TimeToHeight(bi.traj, M.origin.Y + 16)
