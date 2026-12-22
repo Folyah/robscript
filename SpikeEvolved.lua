@@ -1,4 +1,4 @@
-local VERSION = "1.6.9"
+local VERSION = "1.6.10"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -10,6 +10,7 @@ if G.EzeVBToken ~= TOKEN then return end
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
 local Http = game:GetService("HttpService")
 local RS = game:GetService("ReplicatedStorage")
 local LP = Players.LocalPlayer
@@ -29,7 +30,7 @@ if not loaded then
 	return
 end
 
-local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, jumpLead = 0.62, aimStyle = "Open Spot", autoReload = true, infStamina = false, snipeTech = false }
+local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, aimStyle = "Open Spot", autoReload = true, infStamina = false, snipeTech = false }
 pcall(function() for k, v in pairs(Http:JSONDecode(readfile(CFG_FILE))) do if cfg[k] ~= nil then cfg[k] = v end end end)
 local function saveCfg() pcall(function() writefile(CFG_FILE, Http:JSONEncode(cfg)) end) end
 
@@ -501,14 +502,26 @@ RunService:BindToRenderStep("EzeVBMove", Enum.RenderPriority.Last.Value, functio
 end)
 
 local approachJumped = 0
+local function holdingSet()
+	local keyName = cfg.setHoldKey or "Q"
+	if keyName == "MouseButton2" then
+		return UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+	end
+	local key = Enum.KeyCode[keyName]
+	return key ~= nil and UIS:IsKeyDown(key)
+end
 conn(RunService.Heartbeat:Connect(function()
+	if holdingSet() then
+		moveGoal = nil
+		return
+	end
 	if not cfg.autoApproach or not IC.Enabled or IC.Serving then return end
 	local char = LP.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	local M = IC.Match
 	local ok, bi = pcall(IC.BallInfo)
 	if not root or not M or not M.origin or not ok or type(bi) ~= "table" or not bi.live or not bi.traj then return end
-	if bi.toPlay ~= M.myTeam or bi.team ~= M.myTeam or (bi.touches or 0) ~= 2 or bi.lastHitter == char then return end
+	if bi.toPlay ~= M.myTeam or bi.team ~= M.myTeam or ((bi.touches or 0) < 1 or (bi.touches or 0) >= 3) or bi.lastHitter == char then return end
 	if IC.GetMode() ~= "ground" or os.clock() - approachJumped < 1.2 then return end
 	local side = M.myTeam == 1 and 1 or -1
 	local tc = BallMath.TimeToHeight(bi.traj, M.origin.Y + 16)
@@ -536,6 +549,7 @@ conn(RunService.Heartbeat:Connect(function()
 				root.CFrame = CFrame.lookAt(root.Position, root.Position + fwd)
 				RunService.Heartbeat:Wait()
 			end
+			if holdingSet() then return end
 			IC.JumpDown()
 			task.wait()
 			IC.JumpUp()
@@ -737,6 +751,11 @@ toggle(st, "Auto Spike Timing", "autoSpike")
 st:Slider({ name = "Min Contact Quality", min = 0.2, max = 1, default = cfg.minCloseness, decimals = 2, Callback = setCfg("minCloseness") })
 st:Label({ name = "Jump as usual. For jump serves, toss and jump manually; Auto Spike waits for airborne contact." })
 toggle(st, "Auto Approach + Jump", "autoApproach")
+st:Dropdown({ name = "Hold Set To Pause Approach", items = { "Q", "E", "F", "R", "MouseButton2" }, default = cfg.setHoldKey, Callback = function(v)
+	if type(v) == "table" then v = v[1] end
+	if v and cfg.setHoldKey ~= v then cfg.setHoldKey = v saveCfg() end
+end })
+st:Label({ name = "Holding the set key pauses Auto Approach movement and automatic jumps. Default: Q." })
 st:Slider({ name = "Jump Lead (s)", min = 0.35, max = 0.9, default = cfg.jumpLead, decimals = 2, Callback = setCfg("jumpLead") })
 st:Label({ name = "Runs under your set and jumps on time for your style: Thunder taps early for the perfect double-tap, Beast Pounce starts from the back to build momentum." })
 toggle(st, "Long Reach", "longReach")
