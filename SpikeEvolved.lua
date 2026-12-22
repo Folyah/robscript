@@ -1,4 +1,4 @@
-local VERSION = "1.6.2"
+local VERSION = "1.6.3"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -29,7 +29,7 @@ if not loaded then
 	return
 end
 
-local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveSpeedThreshold = 100, diveSlowLead = 0.65, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, jumpLead = 0.62, aimStyle = "Open Spot", autoReload = true, infStamina = false, snipeTech = false }
+local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveReaction = 0.55, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, jumpLead = 0.62, aimStyle = "Open Spot", autoReload = true, infStamina = false, snipeTech = false }
 pcall(function() for k, v in pairs(Http:JSONDecode(readfile(CFG_FILE))) do if cfg[k] ~= nil then cfg[k] = v end end end)
 local function saveCfg() pcall(function() writefile(CFG_FILE, Http:JSONEncode(cfg)) end) end
 
@@ -637,30 +637,18 @@ conn(RunService.Heartbeat:Connect(function()
 		end)
 		return
 	end
-	if cfg.autoDive and os.clock() - lastDive > 0.8 then
+	if cfg.autoDive and left <= 1.2 and os.clock() - lastDive > 0.8 then
 		local range = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100)
 		if range <= 0 then return end
-		local now = workspace:GetServerTimeNow()
-		local currentBall = BallMath.PosAt(bi.traj, now)
-		-- Roblox positions are in studs; estimate km/h from trajectory motion.
-		-- 1 stud ~= 0.28 m (Roblox scale), hence 1 stud/s ~= 1.008 km/h.
-		local speedKmh = (BallMath.PosAt(bi.traj, now + 0.05) - currentBall).Magnitude / 0.05 * 1.008
-		S.diveBallSpeedKmh = speedKmh
-		local fast = speedKmh >= math.clamp(tonumber(cfg.diveSpeedThreshold) or 100, 1, 300)
-		S.diveMode = fast and "Instant" or "Timed"
 		local d = flat(land)
-		if d < 5 or d > range then return end
-		local leftInRange = flat(currentBall) <= range
 		local walk = hum.WalkSpeed * math.max(left - 0.05, 0)
-		if fast then
-			-- Fast balls: dive as soon as the ball is physically in range.
-			if not leftInRange then return end
-		else
-			-- Slower balls: restore the pre-instant timed approach.
-			local lead = math.clamp(tonumber(cfg.diveSlowLead) or 0.65, 0.2, 1.2)
-			if left > 1.2 or d - 4.5 <= walk or left > lead then return end
+		if d < 5 or d > range or d - 4.5 <= walk then return end
+		-- Fast but timed: wait until the ball is close enough to land.
+		local lead = math.clamp(tonumber(cfg.diveReaction) or 0.55, 0.35, 0.85)
+		if left > lead then
+			moveGoal, moveT = land, os.clock()
+			return
 		end
-		-- Prevent repeat dives on the same incoming trajectory.
 		if S.lastDiveTrajT == bi.traj.T then return end
 		S.lastDiveTrajT = bi.traj.T
 		moveGoal, moveT = land, os.clock()
@@ -674,8 +662,7 @@ conn(RunService.Heartbeat:Connect(function()
 			task.wait(0.6)
 			busy = false
 		end)
-	end
-end))
+	endend))
 
 local queueTp = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
 if queueTp then
@@ -756,10 +743,8 @@ local dsec = def:Section({ name = "Receive", side = "left" })
 toggle(dsec, "Auto Bump", "autoBump")
 toggle(dsec, "Auto Dive", "autoDive")
 dsec:Slider({ name = "Dive Reach (studs)", min = 0, max = 100, default = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100), decimals = 0, Callback = setCfg("diveReach") })
-dsec:Slider({ name = "Instant Dive Above (km/h)", min = 50, max = 200, default = math.clamp(tonumber(cfg.diveSpeedThreshold) or 100, 50, 200), decimals = 0, Callback = setCfg("diveSpeedThreshold") })
-dsec:Slider({ name = "Slow Ball Reaction (s)", min = 0.2, max = 1.2, default = math.clamp(tonumber(cfg.diveSlowLead) or 0.65, 0.2, 1.2), decimals = 2, Callback = setCfg("diveSlowLead") })
-dsec:Label({ name = "Below the speed threshold: timed dive. At or above it: immediate dive once in range. Speed is estimated from ball trajectory." })
-liveLabel(dsec, function() return string.format("Ball speed: %.0f km/h  |  Dive mode: %s", S.diveBallSpeedKmh or 0, S.diveMode or "-") end)
+dsec:Slider({ name = "Dive Reaction (seconds)", min = 0.35, max = 0.85, default = math.clamp(tonumber(cfg.diveReaction) or 0.55, 0.35, 0.85), decimals = 2, Callback = setCfg("diveReaction") })
+dsec:Label({ name = "Fast timed Auto Dive. Waits until the ball is approaching its predicted landing point, instead of diving instantly." })
 toggle(dsec, "Auto Move To Ball", "autoMove")
 toggle(dsec, "Infinite Stamina", "infStamina")
 dsec:Label({ name = "Bump passes the ball when it reaches you, Dive throws you at balls you can't walk to, Move runs you to where the ball will drop." })
