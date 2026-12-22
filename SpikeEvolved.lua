@@ -1,4 +1,4 @@
-local VERSION = "1.6.11"
+local VERSION = "1.6.12"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -106,7 +106,7 @@ local function computeSpot()
 		local z = -sz
 		while z <= sz + 0.001 do
 			local flight = math.sqrt((x - mx) ^ 2 + (z - mz) ^ 2 + cy * cy) / speed
-			local reach, gap = 99, 60
+			local reach, gap, blocked = 99, 60, false
 			for i = 1, #foes do
 				local e = foes[i]
 				local d = math.sqrt((e.x - x) ^ 2 + (e.z - z) ^ 2)
@@ -116,7 +116,7 @@ local function computeSpot()
 					local f = (e.x - mx) / (x - mx)
 					if f > 0 and f < 1 then
 						local miss = math.abs(mz + (z - mz) * f - e.z)
-						if miss < 3 then t = -1 end
+						if miss < 3.5 then blocked = true t = -1 end
 						gap = math.min(gap, miss * 2)
 					end
 				end
@@ -124,14 +124,24 @@ local function computeSpot()
 			end
 			local score
 			if cfg.edgePriority then
-				-- Force useful side-line / corner targets without sacrificing court clearance.
-				-- Defenders near an edge still reduce its score.
-				local sideline = sz > 0 and math.abs(z) / sz or 0
-				local backline = math.max(0, math.min(1, depthPart))
-				local edgeBand = sideline >= 0.72
-				score = math.min(gap, 18) * 0.7 + math.min(reach - flight, SAFE) * 3 - flight * 1.4
-				score += edgeBand and (12 + 6 * sideline ^ 4 + 2 * backline ^ 3) or (-18 + 4 * sideline ^ 4)
-				if high then score += 1.1 * (1 - backline) end
+				-- Entire boundary: near net (safe minX), back line and both sidelines.
+				-- First pick realistically defensible, legal perimeter points;
+				-- if all perimeter targets are covered, prefer a safer interior point.
+				local sideDist = math.max(0, sz - math.abs(z))
+				local frontDist = math.max(0, x - minX)
+				local backDist = math.max(0, ex - x)
+				local boundaryDist = math.min(sideDist, frontDist, backDist)
+				local edgeAffinity = math.clamp(1 - boundaryDist / 3, 0, 1)
+				local sideAffinity = math.clamp(1 - sideDist / 3, 0, 1)
+				local endAffinity = math.max(math.clamp(1 - frontDist / 3, 0, 1), math.clamp(1 - backDist / 3, 0, 1))
+				local cornerAffinity = sideAffinity * endAffinity
+				local defenseMargin = reach - flight
+				local open = not blocked and gap >= 5.5 and defenseMargin >= 0.05
+				local tier = (clears and open) and (boundaryDist <= 2.5 and 3 or 2) or (clears and 1 or 0)
+				score = tier * 1000 + math.clamp(defenseMargin, -0.5, 0.6) * 12
+				score += math.min(gap, 18) * 0.15 + edgeAffinity * 5 + cornerAffinity * 1.5 - flight * 1.5
+				if blocked then score -= 25 end
+				if not clears then score = -1e8 end
 			elseif classic then
 				score = math.min(gap, 16) + gap * 0.1 + 1.5 * (math.abs(z) / sz) ^ 4
 				if high then
@@ -153,7 +163,7 @@ local function computeSpot()
 		if x >= ex then break end
 		x = math.min(x + step, ex)
 	end
-	if not bestI then S.spot = nil return end
+	if not bestI or (cfg.edgePriority and bestScore <= -1e7) then S.spot = nil return end
 	local floor = bestScore - (cfg.edgePriority and 0.75 or classic and 2.5 or 0.25)
 	local jump = S.jumpId or 0
 	if S.pickJump ~= jump or not S.pickSpot then
@@ -182,7 +192,12 @@ local function computeSpot()
 	S.spot = Vector3.new(o.X + bx * side, o.Y, o.Z + bz)
 	S.pitch = Config.ComputeAimPitchRad(root.Position, S.spot)
 	S.curveFrom = bx >= 12 and Vector3.new(o.X + (bx - 12) * side, o.Y, o.Z + bz + out * 10) or nil
-	S.lastSpot = string.format("depth %.1f, side %.1f, contact %.2fm", bx, bz, meters)
+	local sideEdge = sz - math.abs(bz) <= 2.5
+	local frontEdge = bx - minX <= 2.5
+	local backEdge = ex - bx <= 2.5
+	local zone = sideEdge and (frontEdge and "front corner" or backEdge and "back corner" or "sideline")
+		or (frontEdge and "near net" or backEdge and "back line" or "open interior")
+	S.lastSpot = string.format("depth %.1f, side %.1f, contact %.2fm, zone %s", bx, bz, meters, zone)
 end
 
 local function faceDir()
@@ -745,7 +760,7 @@ local atk = win:Tab({ name = "Attack", icon = "lucide:crosshair" })
 local sa = atk:Section({ name = "Silent Aim", side = "left" })
 toggle(sa, "Silent Aim", "silentAim")
 toggle(sa, "Prioritize Edges & Corners", "edgePriority")
-sa:Label({ name = "When enabled, aims primarily at side lines and corners while checking defender positions and net clearance. Overrides Aim Style selection." })
+sa:Label({ name = "Scans the full perimeter: near-net edge, back line, sidelines and all four corners. Favors open legal targets away from defenders and airborne blockers; uses the interior if edges are guarded. Overrides Aim Style." })
 toggle(sa, "Aim Serves Too", "aimServe")
 sa:Dropdown({ name = "Aim Style", items = { "Open Spot", "Corners & Lines" }, default = cfg.aimStyle, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
