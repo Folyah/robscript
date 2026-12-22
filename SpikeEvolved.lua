@@ -1,17 +1,5 @@
-local VERSION = "1.6.5"
+local VERSION = "1.6.6"
 local CFG_FILE = "vb_hub_cfg.json"
-
--- Startup diagnostics: display any runtime error instead of silently failing.
-local function notifyStartup(message)
-	warn("[Folyah Spike] " .. tostring(message))
-	pcall(function()
-		game:GetService("StarterGui"):SetCore("SendNotification", {
-			Title = "Folyah Spike", Text = tostring(message):sub(1, 220), Duration = 12
-		})
-	end)
-end
-notifyStartup("Starting v1.6.5...")
-local startupOk, startupErr = xpcall(function()
 
 local G = getgenv and getgenv() or _G
 local TOKEN = {}
@@ -26,9 +14,7 @@ local Http = game:GetService("HttpService")
 local RS = game:GetService("ReplicatedStorage")
 local LP = Players.LocalPlayer
 
-notifyStartup("Waiting for game modules...")
-local Remotes = RS:WaitForChild("VBRemotes", 12)
-if not Remotes then error("VBRemotes not found. Check that you are in Spike Evolved.") end
+local Remotes = RS:WaitForChild("VBRemotes")
 local InputR = Remotes:WaitForChild("Input")
 local AimR = Remotes:FindFirstChild("Aim")
 local function say(text)
@@ -341,7 +327,7 @@ conn(RunService.Heartbeat:Connect(function()
 	local char = LP.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	if not root or not M or not M.origin then return end
-	-- Do not auto-hit the standing serve toss. Wait for the player to jump.
+	-- The auto swing should only happen after the player starts a jump serve.
 	if mode == "serveToss" then return end
 	local close = tonumber(bi.reticleCloseness) or 0
 	local ready = bi.reticleIdeal == true or (peak >= cfg.minCloseness and close < peak - 0.04)
@@ -652,30 +638,23 @@ conn(RunService.Heartbeat:Connect(function()
 		return
 	end
 	if cfg.autoDive and left <= 1.2 and os.clock() - lastDive > 0.8 then
-		local range = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100)
-		if range <= 0 then return end
 		local d = flat(land)
 		local walk = hum.WalkSpeed * math.max(left - 0.05, 0)
-		if d < 5 or d > range or d - 4.5 <= walk then return end
-		-- Fast but timed: wait until the ball is close enough to land.
-		local lead = math.clamp(tonumber(cfg.diveReaction) or 0.55, 0.35, 0.85)
-		if left > lead then
-			moveGoal, moveT = land, os.clock()
-			return
-		end
-		if S.lastDiveTrajT == bi.traj.T then return end
-		S.lastDiveTrajT = bi.traj.T
+		if d < 5 or d - 4.5 <= walk or d > math.clamp(tonumber(cfg.diveReach) or 45, 0, 100) then return end
 		moveGoal, moveT = land, os.clock()
-		lastDive = os.clock()
-		busy = true
-		local dir = Vector3.new(land.X - root.Position.X, 0, land.Z - root.Position.Z).Unit
-		root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
-		task.spawn(function()
-			pcall(IC.Dive)
-			S.dives += 1
-			task.wait(0.6)
-			busy = false
-		end)
+		if left <= math.clamp(tonumber(cfg.diveReaction) or 0.55, 0.35, 0.85) then
+			lastDive = os.clock()
+			busy = true
+			local dir = Vector3.new(land.X - root.Position.X, 0, land.Z - root.Position.Z).Unit
+			root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
+			task.spawn(function()
+				task.wait()
+				pcall(IC.Dive)
+				S.dives += 1
+				task.wait(0.6)
+				busy = false
+			end)
+		end
 	end
 end))
 
@@ -697,13 +676,7 @@ conn(Remotes:WaitForChild("Event").OnClientEvent:Connect(function(kind, data)
 	S.lastLand = string.format("depth %.1f, side %.1f (%s)", (data.at.X - o.X) * side, data.at.Z - o.Z, data.inCourt and "in" or "out")
 end))
 
-notifyStartup("Loading interface...")
-local libraryUrl = "https://raw.githubusercontent.com/mechupacristopher-creator/lua/main/lib/eze_ui.lua"
-local librarySource = game:HttpGet(libraryUrl)
-local libraryChunk, libraryCompileErr = loadstring(librarySource)
-if not libraryChunk then error("UI compile failed: " .. tostring(libraryCompileErr)) end
-local Library = libraryChunk()
-if not Library then error("UI library returned nil") end
+local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/mechupacristopher-creator/lua/main/lib/eze_ui.lua"))()
 if not alive() then pcall(function() Library:Unload() end) return end
 S.lib = Library
 
@@ -747,7 +720,7 @@ sa:Label({ name = "Your character snaps to where it should face instead of turni
 local st = atk:Section({ name = "Spike", side = "right" })
 toggle(st, "Auto Spike Timing", "autoSpike")
 st:Slider({ name = "Min Contact Quality", min = 0.2, max = 1, default = cfg.minCloseness, decimals = 2, Callback = setCfg("minCloseness") })
-st:Label({ name = "Jump as usual. Swings at the best contact. On jump serves, it waits until you are airborne; no auto-hit on the standing toss." })
+st:Label({ name = "Jump as usual. For jump serves, toss and jump manually; Auto Spike waits for airborne contact." })
 toggle(st, "Auto Approach + Jump", "autoApproach")
 st:Slider({ name = "Jump Lead (s)", min = 0.35, max = 0.9, default = cfg.jumpLead, decimals = 2, Callback = setCfg("jumpLead") })
 st:Label({ name = "Runs under your set and jumps on time for your style: Thunder taps early for the perfect double-tap, Beast Pounce starts from the back to build momentum." })
@@ -765,7 +738,6 @@ toggle(dsec, "Auto Bump", "autoBump")
 toggle(dsec, "Auto Dive", "autoDive")
 dsec:Slider({ name = "Dive Reach (studs)", min = 0, max = 100, default = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100), decimals = 0, Callback = setCfg("diveReach") })
 dsec:Slider({ name = "Dive Reaction (seconds)", min = 0.35, max = 0.85, default = math.clamp(tonumber(cfg.diveReaction) or 0.55, 0.35, 0.85), decimals = 2, Callback = setCfg("diveReaction") })
-dsec:Label({ name = "Fast timed Auto Dive. Waits until the ball is approaching its predicted landing point, instead of diving instantly." })
 toggle(dsec, "Auto Move To Ball", "autoMove")
 toggle(dsec, "Infinite Stamina", "infStamina")
 dsec:Label({ name = "Bump passes the ball when it reaches you, Dive throws you at balls you can't walk to, Move runs you to where the ball will drop." })
@@ -813,11 +785,3 @@ function S.Unload()
 end
 
 Library:create_notification({ name = "Eze Hub loaded - RightControl to toggle", duration = 4 })
-
-end, function(err)
-	local traceback = (debug and debug.traceback and debug.traceback(tostring(err), 2)) or tostring(err)
-	return traceback
-end)
-if not startupOk then
-	notifyStartup("Load failed: " .. tostring(startupErr))
-end
