@@ -1,4 +1,4 @@
-local VERSION = "1.6.0"
+local VERSION = "1.6.1"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -29,7 +29,7 @@ if not loaded then
 	return
 end
 
-local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, jumpLead = 0.62, aimStyle = "Open Spot", autoReload = true, infStamina = false, snipeTech = false }
+local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, jumpLead = 0.62, aimStyle = "Open Spot", autoReload = true, infStamina = false, snipeTech = false }
 pcall(function() for k, v in pairs(Http:JSONDecode(readfile(CFG_FILE))) do if cfg[k] ~= nil then cfg[k] = v end end end)
 local function saveCfg() pcall(function() writefile(CFG_FILE, Http:JSONEncode(cfg)) end) end
 
@@ -327,19 +327,8 @@ conn(RunService.Heartbeat:Connect(function()
 	local char = LP.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	if not root or not M or not M.origin then return end
-	if mode == "serveToss" then
-		local traj = bi.traj or IC._lastTossTraj
-		if not cfg.autoSpike or not traj or not IC.Tossed then return end
-		local mods = Config.ComputeTraitModifiers(char) or {}
-		local reach, _, _, ideal = Config.GetServeReachBounds(mods, M.mode, IC.DeviceMode == "touch", IC.DeviceMode == "gamepad")
-		local now = workspace:GetServerTimeNow()
-		local rel = BallMath.PosAt(traj, now) - root.Position
-		local nxt = BallMath.PosAt(traj, now + 1 / 30) - root.Position
-		local flat = Vector3.new(rel.X, 0, rel.Z).Magnitude
-		local off, nextOff = math.abs(rel.Y - ideal), math.abs(nxt.Y - ideal)
-		if flat <= reach * 0.85 and off <= 1.1 and (nextOff >= off or nextOff > 1.1) then swing() end
-		return
-	end
+	-- Do not auto-hit the standing serve toss. Wait for the player to jump.
+	if mode == "serveToss" then return end
 	local close = tonumber(bi.reticleCloseness) or 0
 	local ready = bi.reticleIdeal == true or (peak >= cfg.minCloseness and close < peak - 0.04)
 	local traj = bi.traj or (mode == "serveAir" and IC._lastTossTraj)
@@ -347,6 +336,8 @@ conn(RunService.Heartbeat:Connect(function()
 	local now = workspace:GetServerTimeNow()
 	if mode == "serveAir" then
 		if not IC.Serving or not cfg.autoSpike then return end
+		local humanoid = char:FindFirstChildOfClass("Humanoid")
+		if not humanoid or humanoid.FloorMaterial ~= Enum.Material.Air then return end
 		local H = Config.Hit
 		local function inReach(t)
 			local r = BallMath.PosAt(traj, t) - root.Position
@@ -646,24 +637,27 @@ conn(RunService.Heartbeat:Connect(function()
 		end)
 		return
 	end
-	if cfg.autoDive and left <= 1.2 and os.clock() - lastDive > 0.8 then
+	if cfg.autoDive and os.clock() - lastDive > 0.8 then
+		local range = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100)
+		if range <= 0 then return end
+		-- Trigger on range entry, not on a fixed time-to-land threshold.
+		local currentBall = BallMath.PosAt(bi.traj, workspace:GetServerTimeNow())
 		local d = flat(land)
-		local walk = hum.WalkSpeed * math.max(left - 0.05, 0)
-		if d < 5 or d - 4.5 <= walk or d > math.clamp(tonumber(cfg.diveReach) or 45, 0, 100) then return end
+		if d < 5 or d > range or flat(currentBall) > range then return end
+		-- Avoid repeatedly diving for the same predicted ball trajectory.
+		if S.lastDiveTrajT == bi.traj.T then return end
+		S.lastDiveTrajT = bi.traj.T
 		moveGoal, moveT = land, os.clock()
-		if left <= math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2) then
-			lastDive = os.clock()
-			busy = true
-			local dir = Vector3.new(land.X - root.Position.X, 0, land.Z - root.Position.Z).Unit
-			root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
-			task.spawn(function()
-				task.wait()
-				pcall(IC.Dive)
-				S.dives += 1
-				task.wait(0.6)
-				busy = false
-			end)
-		end
+		lastDive = os.clock()
+		busy = true
+		local dir = Vector3.new(land.X - root.Position.X, 0, land.Z - root.Position.Z).Unit
+		root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
+		task.spawn(function()
+			pcall(IC.Dive)
+			S.dives += 1
+			task.wait(0.6)
+			busy = false
+		end)
 	end
 end))
 
@@ -729,7 +723,7 @@ sa:Label({ name = "Your character snaps to where it should face instead of turni
 local st = atk:Section({ name = "Spike", side = "right" })
 toggle(st, "Auto Spike Timing", "autoSpike")
 st:Slider({ name = "Min Contact Quality", min = 0.2, max = 1, default = cfg.minCloseness, decimals = 2, Callback = setCfg("minCloseness") })
-st:Label({ name = "Jump as usual. Swings at the best contact for your style when the ball is yours. For serves, just toss." })
+st:Label({ name = "Jump as usual. Swings at the best contact. On jump serves, it waits until you are airborne; no auto-hit on the standing toss." })
 toggle(st, "Auto Approach + Jump", "autoApproach")
 st:Slider({ name = "Jump Lead (s)", min = 0.35, max = 0.9, default = cfg.jumpLead, decimals = 2, Callback = setCfg("jumpLead") })
 st:Label({ name = "Runs under your set and jumps on time for your style: Thunder taps early for the perfect double-tap, Beast Pounce starts from the back to build momentum." })
@@ -746,8 +740,7 @@ local dsec = def:Section({ name = "Receive", side = "left" })
 toggle(dsec, "Auto Bump", "autoBump")
 toggle(dsec, "Auto Dive", "autoDive")
 dsec:Slider({ name = "Dive Reach (studs)", min = 0, max = 100, default = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100), decimals = 0, Callback = setCfg("diveReach") })
-dsec:Slider({ name = "Dive Reaction (seconds)", min = 0.2, max = 1.2, default = math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2), decimals = 2, Callback = setCfg("diveLead") })
-dsec:Label({ name = "Reach sets the maximum distance; Reaction determines how early the dive starts. Too early may miss the ball." })
+dsec:Label({ name = "Instant Dive: triggers as soon as the incoming ball and landing point are inside Dive Reach. No timing wait; early dives may miss." })
 toggle(dsec, "Auto Move To Ball", "autoMove")
 toggle(dsec, "Infinite Stamina", "infStamina")
 dsec:Label({ name = "Bump passes the ball when it reaches you, Dive throws you at balls you can't walk to, Move runs you to where the ball will drop." })
