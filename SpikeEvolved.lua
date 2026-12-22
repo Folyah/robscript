@@ -1,4 +1,4 @@
-local VERSION = "1.6.14"
+local VERSION = "1.6.15"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -266,23 +266,24 @@ local function faceDir()
 	return d.Magnitude > 0.1 and d.Unit or nil, root
 end
 
--- Gradual visual yaw during the setup, exact facing only at actual spike contact.
+-- Track a smoothed target independently from HumanoidRootPart.CFrame.
+-- Native InputCtl can update the root after Heartbeat, so writing CFrame here
+-- fights the game's orientation controller and appears like an instant snap.
 local function smoothFacing(root, desired, dt)
-	local current = root.CFrame.LookVector
-	local flat = Vector3.new(current.X, 0, current.Z)
-	if flat.Magnitude < 0.01 then
-		root.CFrame = CFrame.lookAt(root.Position, root.Position + desired)
-		return desired
+	local from = S.visualDir
+	if not from or from.Magnitude < 0.01 then
+		local look = root.CFrame.LookVector
+		from = Vector3.new(look.X, 0, look.Z)
 	end
-	local angle = math.acos(math.clamp(flat.Unit:Dot(desired), -1, 1))
+	if from.Magnitude < 0.01 then return desired end
+	local start = math.atan2(from.Z, from.X)
+	local finish = math.atan2(desired.Z, desired.X)
+	local delta = math.atan2(math.sin(finish - start), math.cos(finish - start))
 	local maxStep = math.rad(math.clamp(tonumber(cfg.smoothTurnSpeed) or 300, 90, 720))
 		* math.clamp(dt or 1 / 60, 1 / 240, 0.05)
-	local alpha = angle < 0.001 and 1 or math.min(1, maxStep / angle)
-	local cf = root.CFrame:Lerp(CFrame.lookAt(root.Position, root.Position + desired), alpha)
-	root.CFrame = cf
-	local look = cf.LookVector
-	local horizontal = Vector3.new(look.X, 0, look.Z)
-	return horizontal.Magnitude > 0.01 and horizontal.Unit or desired
+	if math.abs(delta) <= maxStep then return desired end
+	local yaw = start + math.clamp(delta, -maxStep, maxStep)
+	return Vector3.new(math.cos(yaw), 0, math.sin(yaw))
 end
 
 local function snapSpikeFacing()
@@ -339,10 +340,11 @@ conn(RunService.Heartbeat:Connect(function(dt)
 			if cfg.smoothAimTurn then
 				if S.snapDir and now < (S.snapUntil or 0) then
 					facing = S.snapDir
-					root.CFrame = CFrame.lookAt(root.Position, root.Position + facing)
 				else
 					facing = smoothFacing(root, dir, dt)
 				end
+				-- Let InputCtl apply the gradual facing using its own rotation
+				-- and animation code; do not teleport the root on every frame.
 			else
 				root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
 			end
@@ -884,7 +886,7 @@ toggle(sa, "Mid-Spike Redirect", "redirect")
 sa:Label({ name = "Curve trait only: bends deep spikes out and back in, then re-aims the ball right after contact to wherever is most open at that moment." })
 toggle(sa, "Smooth Turn Until Spike", "smoothAimTurn")
 sa:Slider({ name = "Smooth Turn Speed (deg/s)", min = 90, max = 720, default = math.clamp(tonumber(cfg.smoothTurnSpeed) or 300, 90, 720), decimals = 0, Callback = setCfg("smoothTurnSpeed") })
-sa:Label({ name = "Turns naturally while aiming; locks instantly onto the target only on the actual spike event. Smooth mode takes precedence over Instant Turn." })
+sa:Label({ name = "Smooth mode feeds a gradual target to the game’s native air-turn controller, without forcing CFrame every frame. It snaps precisely only on spike contact; takes precedence over Instant Turn." })
 toggle(sa, "Instant Turn", "instantTurn")
 sa:Label({ name = "Legacy immediate turning when Smooth Turn Until Spike is disabled." })
 local st = atk:Section({ name = "Spike", side = "right" })
