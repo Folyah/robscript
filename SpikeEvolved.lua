@@ -1,5 +1,17 @@
-local VERSION = "1.6.4"
+local VERSION = "1.6.5"
 local CFG_FILE = "vb_hub_cfg.json"
+
+-- Startup diagnostics: display any runtime error instead of silently failing.
+local function notifyStartup(message)
+	warn("[Folyah Spike] " .. tostring(message))
+	pcall(function()
+		game:GetService("StarterGui"):SetCore("SendNotification", {
+			Title = "Folyah Spike", Text = tostring(message):sub(1, 220), Duration = 12
+		})
+	end)
+end
+notifyStartup("Starting v1.6.5...")
+local startupOk, startupErr = xpcall(function()
 
 local G = getgenv and getgenv() or _G
 local TOKEN = {}
@@ -14,7 +26,9 @@ local Http = game:GetService("HttpService")
 local RS = game:GetService("ReplicatedStorage")
 local LP = Players.LocalPlayer
 
-local Remotes = RS:WaitForChild("VBRemotes")
+notifyStartup("Waiting for game modules...")
+local Remotes = RS:WaitForChild("VBRemotes", 12)
+if not Remotes then error("VBRemotes not found. Check that you are in Spike Evolved.") end
 local InputR = Remotes:WaitForChild("Input")
 local AimR = Remotes:FindFirstChild("Aim")
 local function say(text)
@@ -683,7 +697,13 @@ conn(Remotes:WaitForChild("Event").OnClientEvent:Connect(function(kind, data)
 	S.lastLand = string.format("depth %.1f, side %.1f (%s)", (data.at.X - o.X) * side, data.at.Z - o.Z, data.inCourt and "in" or "out")
 end))
 
-local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/mechupacristopher-creator/lua/main/lib/eze_ui.lua"))()
+notifyStartup("Loading interface...")
+local libraryUrl = "https://raw.githubusercontent.com/mechupacristopher-creator/lua/main/lib/eze_ui.lua"
+local librarySource = game:HttpGet(libraryUrl)
+local libraryChunk, libraryCompileErr = loadstring(librarySource)
+if not libraryChunk then error("UI compile failed: " .. tostring(libraryCompileErr)) end
+local Library = libraryChunk()
+if not Library then error("UI library returned nil") end
 if not alive() then pcall(function() Library:Unload() end) return end
 S.lib = Library
 
@@ -793,3 +813,11 @@ function S.Unload()
 end
 
 Library:create_notification({ name = "Eze Hub loaded - RightControl to toggle", duration = 4 })
+
+end, function(err)
+	local traceback = (debug and debug.traceback and debug.traceback(tostring(err), 2)) or tostring(err)
+	return traceback
+end)
+if not startupOk then
+	notifyStartup("Load failed: " .. tostring(startupErr))
+end
