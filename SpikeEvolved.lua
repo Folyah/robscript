@@ -1,4 +1,4 @@
-local VERSION = "1.6.10"
+local VERSION = "1.6.11"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -30,7 +30,7 @@ if not loaded then
 	return
 end
 
-local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, aimStyle = "Open Spot", autoReload = true, infStamina = false, snipeTech = false }
+local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, aimStyle = "Open Spot", autoReload = true, infStamina = false, snipeTech = false }
 pcall(function() for k, v in pairs(Http:JSONDecode(readfile(CFG_FILE))) do if cfg[k] ~= nil then cfg[k] = v end end end)
 local function saveCfg() pcall(function() writefile(CFG_FILE, Http:JSONEncode(cfg)) end) end
 
@@ -123,7 +123,16 @@ local function computeSpot()
 				if t < reach then reach = t end
 			end
 			local score
-			if classic then
+			if cfg.edgePriority then
+				-- Force useful side-line / corner targets without sacrificing court clearance.
+				-- Defenders near an edge still reduce its score.
+				local sideline = sz > 0 and math.abs(z) / sz or 0
+				local backline = math.max(0, math.min(1, depthPart))
+				local edgeBand = sideline >= 0.72
+				score = math.min(gap, 18) * 0.7 + math.min(reach - flight, SAFE) * 3 - flight * 1.4
+				score += edgeBand and (12 + 6 * sideline ^ 4 + 2 * backline ^ 3) or (-18 + 4 * sideline ^ 4)
+				if high then score += 1.1 * (1 - backline) end
+			elseif classic then
 				score = math.min(gap, 16) + gap * 0.1 + 1.5 * (math.abs(z) / sz) ^ 4
 				if high then
 					score += 4 * (1 - depthPart)
@@ -145,7 +154,7 @@ local function computeSpot()
 		x = math.min(x + step, ex)
 	end
 	if not bestI then S.spot = nil return end
-	local floor = bestScore - (classic and 2.5 or 0.25)
+	local floor = bestScore - (cfg.edgePriority and 0.75 or classic and 2.5 or 0.25)
 	local jump = S.jumpId or 0
 	if S.pickJump ~= jump or not S.pickSpot then
 		local pool, fresh = {}, {}
@@ -735,6 +744,8 @@ local win = Library:window({ name = "Eze Hub" })
 local atk = win:Tab({ name = "Attack", icon = "lucide:crosshair" })
 local sa = atk:Section({ name = "Silent Aim", side = "left" })
 toggle(sa, "Silent Aim", "silentAim")
+toggle(sa, "Prioritize Edges & Corners", "edgePriority")
+sa:Label({ name = "When enabled, aims primarily at side lines and corners while checking defender positions and net clearance. Overrides Aim Style selection." })
 toggle(sa, "Aim Serves Too", "aimServe")
 sa:Dropdown({ name = "Aim Style", items = { "Open Spot", "Corners & Lines" }, default = cfg.aimStyle, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
