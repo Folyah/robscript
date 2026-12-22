@@ -1,4 +1,4 @@
-local VERSION = "1.6.12"
+local VERSION = "1.6.13"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -51,15 +51,33 @@ local RUN = 24
 local REACT = 0.25
 
 local function enemies(o, side, depth, hw)
-	local list = {}
+	local list, seen = {}, {}
+	local match = IC.Match
+	local teams = match and match.teams
+	local ours = teams and teams[match.myTeam]
+	local theirs = teams and teams[match.myTeam == 1 and 2 or 1]
+	local teammates, opponents = {}, {}
+	local identified = false
+	for _, member in ipairs(ours and ours.members or {}) do
+		if member.char then teammates[member.char] = true end
+	end
+	for _, member in ipairs(theirs and theirs.members or {}) do
+		if member.char then opponents[member.char] = true identified = true end
+	end
 	local function scan(parent)
 		for _, m in ipairs(parent:GetChildren()) do
-			local r = m ~= LP.Character and m:IsA("Model") and m:FindFirstChild("HumanoidRootPart")
+			local r = m ~= LP.Character and not seen[m] and not teammates[m]
+				and (not identified or opponents[m]) and m:IsA("Model") and m:FindFirstChild("HumanoidRootPart")
 			if r then
+				seen[m] = true
 				local v = r.AssemblyLinearVelocity
+				local pos = r.Position - o
 				local d = r.Position + Vector3.new(v.X, 0, v.Z) * REACT - o
-				if d.X * side > -1 and math.abs(d.X) < depth + 12 and math.abs(d.Z) < hw + 12 and math.abs(d.Y) < 40 then
-					table.insert(list, { x = d.X * side, z = d.Z, air = r.Position.Y - o.Y > 5 })
+				if d.X * side > -1.5 and math.abs(d.X) < depth + 12 and math.abs(d.Z) < hw + 12 and math.abs(d.Y) < 40 then
+					table.insert(list, {
+						x = d.X * side, z = d.Z, nowX = pos.X * side, nowZ = pos.Z,
+						y = pos.Y, air = pos.Y > 5,
+					})
 				end
 			end
 		end
@@ -106,13 +124,46 @@ local function computeSpot()
 		local z = -sz
 		while z <= sz + 0.001 do
 			local flight = math.sqrt((x - mx) ^ 2 + (z - mz) ^ 2 + cy * cy) / speed
-			local reach, gap, blocked = 99, 60, false
+			local reach, gap, blocked, blockMargin = 99, 60, false, 99
 			for i = 1, #foes do
 				local e = foes[i]
 				local d = math.sqrt((e.x - x) ^ 2 + (e.z - z) ^ 2)
 				if d < gap then gap = d end
 				local t = REACT + math.max(0, d - 4.5) / RUN
-				if e.air and e.x < 5 then
+				if cfg.edgePriority and not serving and (e.x > -1.5 and e.x < 7 or e.nowX > -1.5 and e.nowX < 7) then
+					-- Intercept the shot's corridor where it crosses a net-side blocker.
+					-- Check both current and short-term predicted positions.
+					local dx = x - mx
+					if dx > 0.1 then
+						local atX = math.max(0, e.x)
+						local atNowX = math.max(0, e.nowX)
+						local f = (atX - mx) / dx
+						local fn = (atNowX - mx) / dx
+						local miss = 99
+						local ballHeight
+						if f > 0 and f < 1 then
+							miss = math.abs(mz + (z - mz) * f - e.z)
+							ballHeight = cy * (1 - f)
+						end
+						if fn > 0 and fn < 1 then
+							local nowMiss = math.abs(mz + (z - mz) * fn - e.nowZ)
+							if nowMiss < miss then
+								miss = nowMiss
+								ballHeight = cy * (1 - fn)
+							end
+						end
+						local canReachHeight = ballHeight and
+							ballHeight <= e.y + (e.air and 9 or 15) and
+							ballHeight >= (e.air and e.y - 8 or 0)
+						if canReachHeight then
+							local width = e.air and 6.5 or 4.5
+							local clearance = miss - width
+							blockMargin = math.min(blockMargin, clearance)
+							if clearance <= 0 then blocked = true end
+						end
+					end
+				elseif e.air and e.x < 5 then
+					-- Preserve original blocker behavior for legacy aim modes.
 					local f = (e.x - mx) / (x - mx)
 					if f > 0 and f < 1 then
 						local miss = math.abs(mz + (z - mz) * f - e.z)
@@ -137,10 +188,11 @@ local function computeSpot()
 				local cornerAffinity = sideAffinity * endAffinity
 				local defenseMargin = reach - flight
 				local open = not blocked and gap >= 5.5 and defenseMargin >= 0.05
-				local tier = (clears and open) and (boundaryDist <= 2.5 and 3 or 2) or (clears and 1 or 0)
+				local tier = open and (boundaryDist <= 2.5 and 3 or 2) or (not blocked and 1 or 0)
 				score = tier * 1000 + math.clamp(defenseMargin, -0.5, 0.6) * 12
 				score += math.min(gap, 18) * 0.15 + edgeAffinity * 5 + cornerAffinity * 1.5 - flight * 1.5
-				if blocked then score -= 25 end
+				-- A shot through the blocker loses against ANY clear shot.
+				if blocked then score = -500 + math.clamp(blockMargin, -10, 0) * 30 - flight end
 				if not clears then score = -1e8 end
 			elseif classic then
 				score = math.min(gap, 16) + gap * 0.1 + 1.5 * (math.abs(z) / sz) ^ 4
@@ -164,7 +216,7 @@ local function computeSpot()
 		x = math.min(x + step, ex)
 	end
 	if not bestI or (cfg.edgePriority and bestScore <= -1e7) then S.spot = nil return end
-	local floor = bestScore - (cfg.edgePriority and 0.75 or classic and 2.5 or 0.25)
+	local floor = bestScore - (cfg.edgePriority and 0.25 or classic and 2.5 or 0.25)
 	local jump = S.jumpId or 0
 	if S.pickJump ~= jump or not S.pickSpot then
 		local pool, fresh = {}, {}
@@ -174,8 +226,14 @@ local function computeSpot()
 				if not S.lastPick or (candX[i] - S.lastPick.X) ^ 2 + (candZ[i] - S.lastPick.Y) ^ 2 > 64 then table.insert(fresh, i) end
 			end
 		end
-		local from = #fresh > 0 and fresh or pool
-		local i = from[math.random(1, #from)]
+		local i
+		if cfg.edgePriority then
+			-- Best unblocked lane is deterministic, not randomly selected.
+			i = bestI
+		else
+			local from = #fresh > 0 and fresh or pool
+			i = from[math.random(1, #from)]
+		end
 		S.pickSpot = Vector2.new(candX[i], candZ[i])
 		S.pickJump = jump
 	end
@@ -760,7 +818,7 @@ local atk = win:Tab({ name = "Attack", icon = "lucide:crosshair" })
 local sa = atk:Section({ name = "Silent Aim", side = "left" })
 toggle(sa, "Silent Aim", "silentAim")
 toggle(sa, "Prioritize Edges & Corners", "edgePriority")
-sa:Label({ name = "Scans the full perimeter: near-net edge, back line, sidelines and all four corners. Favors open legal targets away from defenders and airborne blockers; uses the interior if edges are guarded. Overrides Aim Style." })
+sa:Label({ name = "Checks near-net blockers along the shot path before selecting an open corner, sideline, near-net area or back line. Can switch to the opposite side when a lane is blocked. Overrides Aim Style." })
 toggle(sa, "Aim Serves Too", "aimServe")
 sa:Dropdown({ name = "Aim Style", items = { "Open Spot", "Corners & Lines" }, default = cfg.aimStyle, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
