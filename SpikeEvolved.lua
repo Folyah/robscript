@@ -1,4 +1,4 @@
-local VERSION = "1.6.13"
+local VERSION = "1.6.14"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -30,7 +30,7 @@ if not loaded then
 	return
 end
 
-local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, aimStyle = "Open Spot", autoReload = true, infStamina = false, snipeTech = false }
+local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, smoothAimTurn = true, smoothTurnSpeed = 300, aimStyle = "Open Spot", autoReload = true, infStamina = false, snipeTech = false }
 pcall(function() for k, v in pairs(Http:JSONDecode(readfile(CFG_FILE))) do if cfg[k] ~= nil then cfg[k] = v end end end)
 local function saveCfg() pcall(function() writefile(CFG_FILE, Http:JSONEncode(cfg)) end) end
 
@@ -266,6 +266,36 @@ local function faceDir()
 	return d.Magnitude > 0.1 and d.Unit or nil, root
 end
 
+-- Gradual visual yaw during the setup, exact facing only at actual spike contact.
+local function smoothFacing(root, desired, dt)
+	local current = root.CFrame.LookVector
+	local flat = Vector3.new(current.X, 0, current.Z)
+	if flat.Magnitude < 0.01 then
+		root.CFrame = CFrame.lookAt(root.Position, root.Position + desired)
+		return desired
+	end
+	local angle = math.acos(math.clamp(flat.Unit:Dot(desired), -1, 1))
+	local maxStep = math.rad(math.clamp(tonumber(cfg.smoothTurnSpeed) or 300, 90, 720))
+		* math.clamp(dt or 1 / 60, 1 / 240, 0.05)
+	local alpha = angle < 0.001 and 1 or math.min(1, maxStep / angle)
+	local cf = root.CFrame:Lerp(CFrame.lookAt(root.Position, root.Position + desired), alpha)
+	root.CFrame = cf
+	local look = cf.LookVector
+	local horizontal = Vector3.new(look.X, 0, look.Z)
+	return horizontal.Magnitude > 0.01 and horizontal.Unit or desired
+end
+
+local function snapSpikeFacing()
+	if not cfg.smoothAimTurn or not cfg.silentAim or not alive() then return end
+	local dir, root = faceDir()
+	if not dir or not root then return end
+	S.snapDir, S.snapUntil = dir, os.clock() + 0.12
+	S.dir, S.visualDir = dir, dir
+	root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
+	IC._airFacingXZ = dir
+	if S.pitch then IC._airPitchRad = S.pitch end
+end
+
 local canAim = hookmetamethod ~= nil and getnamecallmethod ~= nil
 
 local function attacking()
@@ -274,7 +304,7 @@ local function attacking()
 	return M and type(bi) == "table" and bi.live and bi.team == M.myTeam and bi.toPlay == M.myTeam and (bi.touches or 0) >= 1 and (bi.touches or 0) < 3 and bi.lastHitter ~= LP.Character
 end
 
-conn(RunService.Heartbeat:Connect(function()
+conn(RunService.Heartbeat:Connect(function(dt)
 	if not cfg.silentAim or not canAim then S.attacking = false return end
 	local now = os.clock()
 	local grounded = not IC.GetMode or IC.GetMode() == "ground"
@@ -305,10 +335,23 @@ conn(RunService.Heartbeat:Connect(function()
 	S.dir = dir
 	if IC.GetMode and IC.GetMode() ~= "ground" and not (IC.Serving and not IC.Tossed) then
 		if dir then
-			IC._airFacingXZ = dir
+			local facing = dir
+			if cfg.smoothAimTurn then
+				if S.snapDir and now < (S.snapUntil or 0) then
+					facing = S.snapDir
+					root.CFrame = CFrame.lookAt(root.Position, root.Position + facing)
+				else
+					facing = smoothFacing(root, dir, dt)
+				end
+			else
+				root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
+			end
+			S.visualDir = facing
+			IC._airFacingXZ = facing
 			if S.pitch then IC._airPitchRad = S.pitch end
-			root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
 		end
+	else
+		S.visualDir = nil
 	end
 end))
 
@@ -533,6 +576,8 @@ local function rewrite(self, verb, vec, opts)
 	local spot = S.spot
 	if not alive() or not cfg.silentAim or not spot or typeof(vec) ~= "Vector3" then return end
 	if not AIM_VERBS[verb] and not (cfg.aimServe and verb == "bump" and IC.Serving and IC.Tossed) then return end
+	-- The game's actual spike event: align precisely at contact, not during setup.
+	if verb == "spike" then snapSpikeFacing() end
 	if type(opts) == "table" and verb ~= "bump" then
 		if S.dir then opts.airFaceXZ = S.dir end
 		if S.pitch then opts.airPitchRad = S.pitch end
@@ -628,7 +673,7 @@ conn(RunService.Heartbeat:Connect(function()
 			local fwd = S.dir or Vector3.new(side, 0, 0)
 			for _ = 1, 3 do
 				moveGoal = nil
-				root.CFrame = CFrame.lookAt(root.Position, root.Position + fwd)
+				if not cfg.smoothAimTurn then root.CFrame = CFrame.lookAt(root.Position, root.Position + fwd) end
 				RunService.Heartbeat:Wait()
 			end
 			if holdingSet() then return end
@@ -647,7 +692,13 @@ end))
 
 local origStep = Config.StepAirFacingXZ
 Config.StepAirFacingXZ = function(cur, desired, ...)
-	if S.attacking and S.dir and alive() and cfg.silentAim and not IC.Serving then desired = S.dir end
+	if S.attacking and S.dir and alive() and cfg.silentAim and not IC.Serving then
+		if cfg.smoothAimTurn then
+			if S.visualDir then desired = S.visualDir end
+		else
+			desired = S.dir
+		end
+	end
 	return origStep(cur, desired, ...)
 end
 
@@ -659,7 +710,7 @@ local function applyTurn()
 	if not P then return end
 	for _, k in ipairs(TURN_KEYS) do
 		if turnBackup[k] == nil then turnBackup[k] = P[k] end
-		P[k] = cfg.instantTurn and 1000 or turnBackup[k]
+		P[k] = cfg.instantTurn and not cfg.smoothAimTurn and 1000 or turnBackup[k]
 	end
 end
 applyTurn()
@@ -695,7 +746,10 @@ conn(RunService.Heartbeat:Connect(function()
 		local mods = Config.ComputeTraitModifiers(char) or {}
 		S.hasCurve, S.hasSnipe = mods.hasCurve == true, mods.hasSnipe == true
 	end
-	if cfg.instantTurn ~= S.turnOn then S.turnOn = cfg.instantTurn applyTurn() end
+	if cfg.instantTurn ~= S.turnOn or cfg.smoothAimTurn ~= S.smoothTurnOn then
+		S.turnOn, S.smoothTurnOn = cfg.instantTurn, cfg.smoothAimTurn
+		applyTurn()
+	end
 
 	if cfg.jumpBoost > 1 then
 		local v = root.AssemblyLinearVelocity
@@ -828,8 +882,11 @@ sa:Label({ name = "Open Spot: the quickest spot nobody can reach in time. Corner
 toggle(sa, "Curve", "curve")
 toggle(sa, "Mid-Spike Redirect", "redirect")
 sa:Label({ name = "Curve trait only: bends deep spikes out and back in, then re-aims the ball right after contact to wherever is most open at that moment." })
+toggle(sa, "Smooth Turn Until Spike", "smoothAimTurn")
+sa:Slider({ name = "Smooth Turn Speed (deg/s)", min = 90, max = 720, default = math.clamp(tonumber(cfg.smoothTurnSpeed) or 300, 90, 720), decimals = 0, Callback = setCfg("smoothTurnSpeed") })
+sa:Label({ name = "Turns naturally while aiming; locks instantly onto the target only on the actual spike event. Smooth mode takes precedence over Instant Turn." })
 toggle(sa, "Instant Turn", "instantTurn")
-sa:Label({ name = "Your character snaps to where it should face instead of turning slowly." })
+sa:Label({ name = "Legacy immediate turning when Smooth Turn Until Spike is disabled." })
 local st = atk:Section({ name = "Spike", side = "right" })
 toggle(st, "Auto Spike Timing", "autoSpike")
 st:Slider({ name = "Min Contact Quality", min = 0.2, max = 1, default = cfg.minCloseness, decimals = 2, Callback = setCfg("minCloseness") })
