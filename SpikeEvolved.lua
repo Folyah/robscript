@@ -1,4 +1,4 @@
-local VERSION = "1.6.6"
+local VERSION = "1.6.7"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -29,7 +29,7 @@ if not loaded then
 	return
 end
 
-local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveReaction = 0.55, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, jumpLead = 0.62, aimStyle = "Open Spot", autoReload = true, infStamina = false, snipeTech = false }
+local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, jumpLead = 0.62, aimStyle = "Open Spot", autoReload = true, infStamina = false, snipeTech = false }
 pcall(function() for k, v in pairs(Http:JSONDecode(readfile(CFG_FILE))) do if cfg[k] ~= nil then cfg[k] = v end end end)
 local function saveCfg() pcall(function() writefile(CFG_FILE, Http:JSONEncode(cfg)) end) end
 
@@ -327,7 +327,7 @@ conn(RunService.Heartbeat:Connect(function()
 	local char = LP.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	if not root or not M or not M.origin then return end
-	-- The auto swing should only happen after the player starts a jump serve.
+	-- Do not hit during the toss; let the user jump before auto-swing.
 	if mode == "serveToss" then return end
 	local close = tonumber(bi.reticleCloseness) or 0
 	local ready = bi.reticleIdeal == true or (peak >= cfg.minCloseness and close < peak - 0.04)
@@ -642,7 +642,7 @@ conn(RunService.Heartbeat:Connect(function()
 		local walk = hum.WalkSpeed * math.max(left - 0.05, 0)
 		if d < 5 or d - 4.5 <= walk or d > math.clamp(tonumber(cfg.diveReach) or 45, 0, 100) then return end
 		moveGoal, moveT = land, os.clock()
-		if left <= math.clamp(tonumber(cfg.diveReaction) or 0.55, 0.35, 0.85) then
+		if left <= math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2) then
 			lastDive = os.clock()
 			busy = true
 			local dir = Vector3.new(land.X - root.Position.X, 0, land.Z - root.Position.Z).Unit
@@ -737,7 +737,8 @@ local dsec = def:Section({ name = "Receive", side = "left" })
 toggle(dsec, "Auto Bump", "autoBump")
 toggle(dsec, "Auto Dive", "autoDive")
 dsec:Slider({ name = "Dive Reach (studs)", min = 0, max = 100, default = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100), decimals = 0, Callback = setCfg("diveReach") })
-dsec:Slider({ name = "Dive Reaction (seconds)", min = 0.35, max = 0.85, default = math.clamp(tonumber(cfg.diveReaction) or 0.55, 0.35, 0.85), decimals = 2, Callback = setCfg("diveReaction") })
+dsec:Slider({ name = "Dive Reaction (seconds)", min = 0.2, max = 1.2, default = math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2), decimals = 2, Callback = setCfg("diveLead") })
+dsec:Label({ name = "Reach sets the maximum distance; Reaction determines how early the dive starts. Too early may miss the ball." })
 toggle(dsec, "Auto Move To Ball", "autoMove")
 toggle(dsec, "Infinite Stamina", "infStamina")
 dsec:Label({ name = "Bump passes the ball when it reaches you, Dive throws you at balls you can't walk to, Move runs you to where the ball will drop." })
