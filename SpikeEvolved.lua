@@ -1,4 +1,4 @@
-local VERSION = "1.6.3"
+local VERSION = "1.6.4"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -662,7 +662,8 @@ conn(RunService.Heartbeat:Connect(function()
 			task.wait(0.6)
 			busy = false
 		end)
-	endend))
+	end
+end))
 
 local queueTp = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
 if queueTp then
