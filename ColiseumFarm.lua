@@ -1,4 +1,4 @@
-local VERSION = "0.2"
+local VERSION = "0.3"
 local G = getgenv and getgenv() or _G
 if G.FolyahFarm and G.FolyahFarm.Stop then pcall(G.FolyahFarm.Stop) end
 local Players, RS, RunService = game:GetService("Players"), game:GetService("ReplicatedStorage"), game:GetService("RunService")
@@ -115,7 +115,7 @@ local function leaveMatch(token)
     return true
 end
 local function serveSetup(token)
-    log("Meu saque: ataque + andar e olhar para a direita por 3s...")
+    log("Meu saque: camera e personagem 90 graus a direita por 3s...")
     -- Prevent the Eze Hub aim controller from fighting the right-facing setup.
     setPlay(false, true)
     local cam = workspace.CurrentCamera
@@ -124,6 +124,26 @@ local function serveSetup(token)
     local dir = Vector3.new(right.X, 0, right.Z)
     if dir.Magnitude < 0.01 then log("Direita da camera indisponivel") return false end
     dir = dir.Unit
+    -- Lock the camera 90 degrees to its original RIGHT, rather than merely
+    -- turning the avatar. The game's serving ray uses the camera viewpoint.
+    local originalLook = cam.CFrame.LookVector
+    local pitch = math.clamp(originalLook.Y, -0.95, 0.95)
+    local horizontal = math.sqrt(1 - pitch * pitch)
+    local cameraLook = Vector3.new(dir.X * horizontal, pitch, dir.Z * horizontal).Unit
+    local focusAtStart = cam.Focus.Position
+    local cameraDistance = (cam.CFrame.Position - focusAtStart).Magnitude
+    local function faceCameraRight()
+        local camera = workspace.CurrentCamera
+        if not camera then return end
+        -- The native camera updates Focus as the player moves. Orbit around
+        -- that moving focus and retain the original viewing pitch/distance.
+        local focus = camera.Focus.Position
+        if cameraDistance > 0.2 then
+            camera.CFrame = CFrame.lookAt(focus - cameraLook * cameraDistance, focus)
+        else
+            camera.CFrame = CFrame.lookAt(camera.CFrame.Position, camera.CFrame.Position + cameraLook)
+        end
+    end
     local rootTime = os.clock()
     moving, facingRight = true, true
     RunService:BindToRenderStep("FolyahFarmRight", Enum.RenderPriority.Last.Value + 20, function()
@@ -142,7 +162,11 @@ local function serveSetup(token)
                 hum:Move(Vector3.zero, false)
             end
         end
+        -- RenderPriority.Last runs after the default Roblox camera controller.
+        faceCameraRight()
     end)
+    -- Apply the viewpoint before pressing the serve button, too.
+    faceCameraRight()
     down = true
     local ok,err = pcall(IC.PrimaryDown)
     if not ok then release() log("Falha ao segurar ataque: " .. tostring(err)) return false end
@@ -155,7 +179,7 @@ local function serveSetup(token)
     release()
     if not alive(token) or not getMatch() then return false end
     setPlay(true)
-    log("Preparacao concluida: direita mantida +0,3s; Approach ativo.")
+    log("Preparacao concluida: camera a direita +0,3s; Approach ativo.")
     return true
 end
 local function loop(token)
