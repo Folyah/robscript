@@ -1,4 +1,4 @@
-local VERSION = "0.1"
+local VERSION = "0.2"
 local G = getgenv and getgenv() or _G
 if G.FolyahFarm and G.FolyahFarm.Stop then pcall(G.FolyahFarm.Stop) end
 local Players, RS, RunService = game:GetService("Players"), game:GetService("ReplicatedStorage"), game:GetService("RunService")
@@ -8,7 +8,7 @@ local IC = require(RS:WaitForChild("VBClient"):WaitForChild("InputCtl"))
 local HUB = "https://raw.githubusercontent.com/Folyah/robscript/main/SpikeEvolved.lua"
 local farm = {run=false, token=0, matchId=nil, rounds=0, retries=0, status="Pronto"}
 G.FolyahFarm = farm
-local down, moving, cfgBackup = false, false, nil
+local down, moving, facingRight, cfgBackup = false, false, false, nil
 local function log(s)
     farm.status = s
     warn("[Coliseum Farm] " .. s)
@@ -24,8 +24,8 @@ local function matchIdFrom(obj)
     return nil
 end
 local function release()
-    if moving then
-        moving = false
+    if moving or facingRight then
+        moving, facingRight = false, false
         pcall(function() RunService:UnbindFromRenderStep("FolyahFarmRight") end)
         local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
         if hum then pcall(function() hum:Move(Vector3.zero, false) end) end
@@ -36,15 +36,16 @@ local function hubCfg()
     local hub = G.EzeVB
     return hub and hub.cfg
 end
-local function setPlay(enabled)
+local function setPlay(enabled, preparing)
     local cfg = hubCfg()
     if not cfg then return false end
     if not cfgBackup then
         cfgBackup = {}
         for _, k in ipairs({"autoSpike","silentAim","autoApproach","autoBump","autoDive"}) do cfgBackup[k] = cfg[k] end
     end
-    cfg.autoSpike, cfg.silentAim, cfg.autoBump, cfg.autoDive = true, true, true, true
-    cfg.autoApproach = enabled
+    cfg.autoSpike, cfg.silentAim = not preparing, not preparing
+    cfg.autoBump, cfg.autoDive = not preparing, not preparing
+    cfg.autoApproach = enabled and not preparing
     return true
 end
 local function restore()
@@ -67,7 +68,7 @@ local function waitFor(token, time, pred)
     while alive(token) and os.clock() - started < time do
         local ok, result = pcall(pred)
         if ok and result then return result end
-        task.wait(0.1)
+        task.wait(0.025)
     end
     return nil
 end
@@ -99,39 +100,62 @@ local function invoke(data)
 end
 local function leaveMatch(token)
     release()
-    setPlay(false)
+    setPlay(false, true)
     local id = farm.matchId or matchIdFrom(IC.Match)
     if not id then log("Sem matchId atual: interrompido para nao usar ID antigo.") return false end
     log("Saindo da partida " .. id)
     local ok,err = invoke({op="leave",matchId=id,force=true})
     if not ok then log("Falha ao sair: " .. tostring(err)) return false end
-    waitFor(token,8,function() return not getMatch() end)
+    local exited = waitFor(token,4,function() return not getMatch() end)
+    if not exited then
+        log("Servidor ainda nao encerrou a partida anterior.")
+        return false
+    end
     farm.matchId = nil
     return true
 end
 local function serveSetup(token)
-    log("Meu saque: segurando ataque e andando a direita 3s...")
-    setPlay(false)
+    log("Meu saque: ataque + andar e olhar para a direita por 3s...")
+    -- Prevent the Eze Hub aim controller from fighting the right-facing setup.
+    setPlay(false, true)
+    local cam = workspace.CurrentCamera
+    local right = cam and cam.CFrame.RightVector
+    if not right then log("Camera indisponivel") return false end
+    local dir = Vector3.new(right.X, 0, right.Z)
+    if dir.Magnitude < 0.01 then log("Direita da camera indisponivel") return false end
+    dir = dir.Unit
     local rootTime = os.clock()
-    moving = true
+    moving, facingRight = true, true
     RunService:BindToRenderStep("FolyahFarmRight", Enum.RenderPriority.Last.Value + 20, function()
-        if not alive(token) or not moving then return end
-        local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
-        local cam = workspace.CurrentCamera
-        if hum and cam then
-            local r = cam.CFrame.RightVector
-            local dir = Vector3.new(r.X,0,r.Z)
-            if dir.Magnitude > 0.01 then hum:Move(dir.Unit,false) end
+        if not alive(token) or not facingRight then return end
+        local char = LP.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if root then
+            root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
+            IC._airFacingXZ = dir
+        end
+        if hum then
+            if moving then
+                hum:Move(dir, false)
+            else
+                hum:Move(Vector3.zero, false)
+            end
         end
     end)
     down = true
     local ok,err = pcall(IC.PrimaryDown)
     if not ok then release() log("Falha ao segurar ataque: " .. tostring(err)) return false end
-    while alive(token) and getMatch() and os.clock() - rootTime < 3 do task.wait(0.05) end
+    while alive(token) and getMatch() and os.clock() - rootTime < 3 do task.wait(0.025) end
+    -- Release the ball, stop walking, but maintain the facing direction for 0.3s.
+    moving = false
+    if down then down = false pcall(IC.PrimaryUp) end
+    local releasedAt = os.clock()
+    while alive(token) and getMatch() and os.clock() - releasedAt < 0.3 do task.wait(0.025) end
     release()
     if not alive(token) or not getMatch() then return false end
     setPlay(true)
-    log("Preparacao concluida; Approach + Auto Spike ativos.")
+    log("Preparacao concluida: direita mantida +0,3s; Approach ativo.")
     return true
 end
 local function loop(token)
@@ -160,10 +184,17 @@ local function loop(token)
         end
         farm.rounds += 1
         local m = getMatch()
-        log("Partida iniciada; aguardando seu saque...")
-        local serve = waitFor(token,8,function()
+        log("Partida iniciada; verificando sacador...")
+        -- Give the match state a small settling window to avoid a false retry
+        -- while the local client still has its initial Serving=false.
+        local detectedAt = os.clock()
+        local serve = waitFor(token,1.1,function()
             if getMatch() ~= m then return "changed" end
             if IC.Serving == true then return "mine" end
+            local elapsed = os.clock() - detectedAt
+            if IC.Serving == false and elapsed >= 0.35 and (IC.Enabled == true or elapsed >= 0.8) then
+                return "theirs"
+            end
         end)
         if not alive(token) then break end
         if serve == "mine" then
@@ -180,8 +211,8 @@ local function loop(token)
             log("Nao sou o sacador. Reinicio #" .. farm.retries)
             if getMatch() and not leaveMatch(token) then farm.Stop() return end
         end
-        setPlay(false)
-        task.wait(2.5)
+        setPlay(false, true)
+        task.wait(0.05)
     end
     release()
     restore()
