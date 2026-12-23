@@ -1,4 +1,4 @@
-local VERSION = "0.4"
+local VERSION = "0.5"
 local G = getgenv and getgenv() or _G
 if G.FolyahFarm and G.FolyahFarm.Stop then pcall(G.FolyahFarm.Stop) end
 local Players, RS, RunService = game:GetService("Players"), game:GetService("ReplicatedStorage"), game:GetService("RunService")
@@ -135,16 +135,6 @@ local function serveSetup(token)
     log("Meu saque: camera e personagem 90 graus a direita por 3s...")
     -- Prevent the Eze Hub aim controller from fighting the right-facing setup.
     setPlay(false, true)
-    -- Some matches report Serving before the client accepts input.
-    -- Never start walking until the serve control is actually available.
-    local ready = waitFor(token, 4, function()
-        if not getMatch() or IC.Serving ~= true then return nil end
-        if IC.Enabled == true and IC.Tossed ~= true then return true end
-    end)
-    if not ready then
-        log("Saque indisponivel: controle nao ficou pronto; reiniciando.")
-        return false
-    end
     local cam = workspace.CurrentCamera
     local right = cam and cam.CFrame.RightVector
     if not right then log("Camera indisponivel") return false end
@@ -202,33 +192,29 @@ local function serveSetup(token)
     local ok,err = pcall(IC.PrimaryDown)
     if not ok then release() log("Falha ao segurar ataque: " .. tostring(err)) return false end
     down = true
-    -- Allow the client to process the press before any movement.
+    -- Start moving only after the press call succeeds. Keep the hold for the
+    -- full configured interval even if the game's Serving flag changes mid-serve.
     task.wait(0.1)
-    if not alive(token) or not getMatch() or IC.Serving ~= true then
+    if not alive(token) or not getMatch() then
         release()
-        log("Saque nao ficou ativo apos pressionar; sem caminhada.")
         return false
     end
-    -- Start walking only with an active serve. The press stays held throughout.
     local pressedAt = os.clock()
     moving = true
     while alive(token) and getMatch() and os.clock() - pressedAt < 3 do
-        if IC.Serving ~= true then break end
         task.wait(0.025)
     end
     moving = false
     if down then down = false pcall(IC.PrimaryUp) end
-    local heldFor = os.clock() - pressedAt
-    if heldFor < 2.9 then
-        log(("Saque encerrado cedo (%.2fs); estado Serving=%s, Tossed=%s"):format(
-            heldFor, tostring(IC.Serving), tostring(IC.Tossed)))
-    end
     -- Keep the camera aimed right briefly after releasing.
     local releasedAt = os.clock()
     while alive(token) and getMatch() and os.clock() - releasedAt < 0.3 do task.wait(0.025) end
     release()
-    if not alive(token) or not getMatch() then return false end
+    if not alive(token) then return false end
+    -- Always restore the hub controls after the serve attempt, including when
+    -- the match state changes during the release window.
     setPlay(true)
+    if not getMatch() then return false end
     log("Saque concluido; camera original restaurada; Approach ativo.")
     return true
 end
