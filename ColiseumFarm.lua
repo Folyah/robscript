@@ -1,4 +1,4 @@
-local VERSION = "0.2.2"
+local VERSION = "0.2.1"
 local G = getgenv and getgenv() or _G
 if G.FolyahFarm and G.FolyahFarm.Stop then pcall(G.FolyahFarm.Stop) end
 local Players, RS, RunService = game:GetService("Players"), game:GetService("ReplicatedStorage"), game:GetService("RunService")
@@ -9,7 +9,6 @@ local HUB = "https://raw.githubusercontent.com/Folyah/robscript/main/SpikeEvolve
 local farm = {run=false, token=0, matchId=nil, rounds=0, retries=0, status="Pronto"}
 G.FolyahFarm = farm
 local down, moving, facingRight, cfgBackup = false, false, false, nil
-local frozenHum, frozenWalkSpeed = nil, nil
 local function log(s)
     farm.status = s
     warn("[Coliseum Farm] " .. s)
@@ -32,10 +31,6 @@ local function release()
         if hum then pcall(function() hum:Move(Vector3.zero, false) end) end
     end
     if down then down = false pcall(IC.PrimaryUp) end
-    if frozenHum then
-        pcall(function() frozenHum.WalkSpeed = frozenWalkSpeed end)
-        frozenHum, frozenWalkSpeed = nil, nil
-    end
 end
 local function hubCfg()
     local hub = G.EzeVB
@@ -120,46 +115,10 @@ local function leaveMatch(token)
     return true
 end
 local function serveSetup(token)
-    log("Meu saque: segurando a bola parado por 3 segundos...")
-    -- The original v0.2 detector/restart remain intact. This section
-    -- explicitly blocks player movement until PrimaryUp succeeds.
+    log("Meu saque: segurando a bola por 3 segundos...")
+    -- v0.2 original mechanics: do not rotate the camera or change serving detection.
     setPlay(false, true)
-    local cam = workspace.CurrentCamera
-    local look = cam and cam.CFrame.LookVector
-    if not look then log("Camera indisponivel") return false end
-    local dir = Vector3.new(look.X, 0, look.Z)
-    if dir.Magnitude < 0.01 then log("Direcao frontal indisponivel") return false end
-    dir = dir.Unit
-
-    local char = LP.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if not hum or hum.Health <= 0 then
-        log("Personagem ainda nao esta pronto para segurar o saque.")
-        return false
-    end
-
-    -- Freeze WalkSpeed AND counter other client movers during the hold.
-    -- This overrides a lingering goal from EzeVBMove, controller input,
-    -- and horizontal sliding; restores WalkSpeed on any cancellation.
-    frozenHum, frozenWalkSpeed = hum, hum.WalkSpeed
-    hum.WalkSpeed = 0
-    moving, facingRight = false, true
-    RunService:BindToRenderStep("FolyahFarmRight", Enum.RenderPriority.Last.Value + 50, function()
-        if not alive(token) or not facingRight then return end
-        local currentHum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
-        if not currentHum then return end
-        if moving then
-            currentHum:Move(dir, false)
-        else
-            currentHum:Move(Vector3.zero, false)
-            local root = LP.Character:FindFirstChild("HumanoidRootPart")
-            if root then
-                local vel = root.AssemblyLinearVelocity
-                root.AssemblyLinearVelocity = Vector3.new(0, vel.Y, 0)
-            end
-        end
-    end)
-
+    local rootTime = os.clock()
     down = true
     local ok,err = pcall(IC.PrimaryDown)
     if not ok then
@@ -167,21 +126,34 @@ local function serveSetup(token)
         log("Falha ao segurar o saque: " .. tostring(err))
         return false
     end
-    local rootTime = os.clock()
     while alive(token) and getMatch() and os.clock() - rootTime < 3 do
         task.wait(0.025)
     end
-
-    -- The 1s forward run begins ONLY after releasing the left mouse action.
     if down then down = false pcall(IC.PrimaryUp) end
     if not alive(token) or not getMatch() then release() return false end
-    if frozenHum then
-        pcall(function() frozenHum.WalkSpeed = frozenWalkSpeed end)
-        frozenHum, frozenWalkSpeed = nil, nil
+
+    log("Bola solta: andando para frente por 1 segundo...")
+    local cam = workspace.CurrentCamera
+    local look = cam and cam.CFrame.LookVector
+    if not look then
+        release()
+        log("Camera indisponivel para orientar a caminhada.")
+        return false
     end
-    log("Bola solta: agora andando para frente por 1 segundo...")
+    local dir = Vector3.new(look.X, 0, look.Z)
+    if dir.Magnitude < 0.01 then
+        release()
+        log("Direcao frontal indisponivel.")
+        return false
+    end
+    dir = dir.Unit
+    moving, facingRight = true, true
+    RunService:BindToRenderStep("FolyahFarmRight", Enum.RenderPriority.Last.Value + 20, function()
+        if not alive(token) or not moving then return end
+        local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+        if hum then hum:Move(dir, false) end
+    end)
     local walkStart = os.clock()
-    moving = true
     while alive(token) and getMatch() and os.clock() - walkStart < 1 do
         task.wait(0.025)
     end
@@ -189,7 +161,7 @@ local function serveSetup(token)
     if not alive(token) or not getMatch() then return false end
 
     setPlay(true)
-    log("Terminou caminhada: pulando. Auto Spike + Approach ativos.")
+    log("Andou 1s: iniciando salto. Auto Spike + Approach ativos.")
     local jumped,jumpErr = pcall(IC.JumpDown)
     if not jumped then
         log("Falha ao iniciar salto: " .. tostring(jumpErr))
