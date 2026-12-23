@@ -1,4 +1,4 @@
-local VERSION = "0.2.1"
+local VERSION = "0.2.3"
 local G = getgenv and getgenv() or _G
 if G.FolyahFarm and G.FolyahFarm.Stop then pcall(G.FolyahFarm.Stop) end
 local Players, RS, RunService = game:GetService("Players"), game:GetService("ReplicatedStorage"), game:GetService("RunService")
@@ -68,7 +68,7 @@ local function waitFor(token, time, pred)
     while alive(token) and os.clock() - started < time do
         local ok, result = pcall(pred)
         if ok and result then return result end
-        task.wait(0.025)
+        task.wait(0.1)
     end
     return nil
 end
@@ -100,17 +100,13 @@ local function invoke(data)
 end
 local function leaveMatch(token)
     release()
-    setPlay(false, true)
+    setPlay(false)
     local id = farm.matchId or matchIdFrom(IC.Match)
     if not id then log("Sem matchId atual: interrompido para nao usar ID antigo.") return false end
     log("Saindo da partida " .. id)
     local ok,err = invoke({op="leave",matchId=id,force=true})
     if not ok then log("Falha ao sair: " .. tostring(err)) return false end
-    local exited = waitFor(token,4,function() return not getMatch() end)
-    if not exited then
-        log("Servidor ainda nao encerrou a partida anterior.")
-        return false
-    end
+    waitFor(token,8,function() return not getMatch() end)
     farm.matchId = nil
     return true
 end
@@ -197,17 +193,10 @@ local function loop(token)
         end
         farm.rounds += 1
         local m = getMatch()
-        log("Partida iniciada; verificando sacador...")
-        -- Give the match state a small settling window to avoid a false retry
-        -- while the local client still has its initial Serving=false.
-        local detectedAt = os.clock()
-        local serve = waitFor(token,1.1,function()
+        log("Partida iniciada; aguardando seu saque...")
+        local serve = waitFor(token,8,function()
             if getMatch() ~= m then return "changed" end
             if IC.Serving == true then return "mine" end
-            local elapsed = os.clock() - detectedAt
-            if IC.Serving == false and elapsed >= 0.35 and (IC.Enabled == true or elapsed >= 0.8) then
-                return "theirs"
-            end
         end)
         if not alive(token) then break end
         if serve == "mine" then
@@ -224,8 +213,8 @@ local function loop(token)
             log("Nao sou o sacador. Reinicio #" .. farm.retries)
             if getMatch() and not leaveMatch(token) then farm.Stop() return end
         end
-        setPlay(false, true)
-        task.wait(0.05)
+        setPlay(false)
+        task.wait(2.5)
     end
     release()
     restore()
