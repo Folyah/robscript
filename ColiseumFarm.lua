@@ -1,4 +1,4 @@
-local VERSION = "0.3"
+local VERSION = "0.4"
 local G = getgenv and getgenv() or _G
 if G.FolyahFarm and G.FolyahFarm.Stop then pcall(G.FolyahFarm.Stop) end
 local Players, RS, RunService = game:GetService("Players"), game:GetService("ReplicatedStorage"), game:GetService("RunService")
@@ -9,6 +9,7 @@ local HUB = "https://raw.githubusercontent.com/Folyah/robscript/main/SpikeEvolve
 local farm = {run=false, token=0, matchId=nil, rounds=0, retries=0, status="Pronto"}
 G.FolyahFarm = farm
 local down, moving, facingRight, cfgBackup = false, false, false, nil
+local cameraRestore, airFacingRestore = nil, nil
 local function log(s)
     farm.status = s
     warn("[Coliseum Farm] " .. s)
@@ -24,13 +25,29 @@ local function matchIdFrom(obj)
     return nil
 end
 local function release()
-    if moving or facingRight then
-        moving, facingRight = false, false
-        pcall(function() RunService:UnbindFromRenderStep("FolyahFarmRight") end)
-        local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
-        if hum then pcall(function() hum:Move(Vector3.zero, false) end) end
-    end
+    -- Release the held serve before touching the camera or the other controls.
     if down then down = false pcall(IC.PrimaryUp) end
+    moving, facingRight = false, false
+    pcall(function() RunService:UnbindFromRenderStep("FolyahFarmRight") end)
+    local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+    if hum then pcall(function() hum:Move(Vector3.zero, false) end) end
+    if cameraRestore then IC._airFacingXZ = airFacingRestore end
+    airFacingRestore = nil
+    local previous = cameraRestore
+    cameraRestore = nil
+    if previous then
+        pcall(function()
+            local cam = workspace.CurrentCamera
+            if cam and cam == previous.camera then
+                local focus = cam.Focus.Position
+                if previous.distance > 0.2 then
+                    cam.CFrame = CFrame.lookAt(focus - previous.look * previous.distance, focus)
+                else
+                    cam.CFrame = CFrame.lookAt(cam.CFrame.Position, cam.CFrame.Position + previous.look)
+                end
+            end
+        end)
+    end
 end
 local function hubCfg()
     local hub = G.EzeVB
@@ -118,6 +135,16 @@ local function serveSetup(token)
     log("Meu saque: camera e personagem 90 graus a direita por 3s...")
     -- Prevent the Eze Hub aim controller from fighting the right-facing setup.
     setPlay(false, true)
+    -- Some matches report Serving before the client accepts input.
+    -- Never start walking until the serve control is actually available.
+    local ready = waitFor(token, 4, function()
+        if not getMatch() or IC.Serving ~= true then return nil end
+        if IC.Enabled == true and IC.Tossed ~= true then return true end
+    end)
+    if not ready then
+        log("Saque indisponivel: controle nao ficou pronto; reiniciando.")
+        return false
+    end
     local cam = workspace.CurrentCamera
     local right = cam and cam.CFrame.RightVector
     if not right then log("Camera indisponivel") return false end
@@ -144,8 +171,13 @@ local function serveSetup(token)
             camera.CFrame = CFrame.lookAt(camera.CFrame.Position, camera.CFrame.Position + cameraLook)
         end
     end
-    local rootTime = os.clock()
-    moving, facingRight = true, true
+    cameraRestore = {
+        camera = cam,
+        look = cam.CFrame.LookVector,
+        distance = (cam.CFrame.Position - cam.Focus.Position).Magnitude,
+    }
+    airFacingRestore = IC._airFacingXZ
+    moving, facingRight = false, true
     RunService:BindToRenderStep("FolyahFarmRight", Enum.RenderPriority.Last.Value + 20, function()
         if not alive(token) or not facingRight then return end
         local char = LP.Character
@@ -167,19 +199,37 @@ local function serveSetup(token)
     end)
     -- Apply the viewpoint before pressing the serve button, too.
     faceCameraRight()
-    down = true
     local ok,err = pcall(IC.PrimaryDown)
     if not ok then release() log("Falha ao segurar ataque: " .. tostring(err)) return false end
-    while alive(token) and getMatch() and os.clock() - rootTime < 3 do task.wait(0.025) end
-    -- Release the ball, stop walking, but maintain the facing direction for 0.3s.
+    down = true
+    -- Allow the client to process the press before any movement.
+    task.wait(0.1)
+    if not alive(token) or not getMatch() or IC.Serving ~= true then
+        release()
+        log("Saque nao ficou ativo apos pressionar; sem caminhada.")
+        return false
+    end
+    -- Start walking only with an active serve. The press stays held throughout.
+    local pressedAt = os.clock()
+    moving = true
+    while alive(token) and getMatch() and os.clock() - pressedAt < 3 do
+        if IC.Serving ~= true then break end
+        task.wait(0.025)
+    end
     moving = false
     if down then down = false pcall(IC.PrimaryUp) end
+    local heldFor = os.clock() - pressedAt
+    if heldFor < 2.9 then
+        log(("Saque encerrado cedo (%.2fs); estado Serving=%s, Tossed=%s"):format(
+            heldFor, tostring(IC.Serving), tostring(IC.Tossed)))
+    end
+    -- Keep the camera aimed right briefly after releasing.
     local releasedAt = os.clock()
     while alive(token) and getMatch() and os.clock() - releasedAt < 0.3 do task.wait(0.025) end
     release()
     if not alive(token) or not getMatch() then return false end
     setPlay(true)
-    log("Preparacao concluida: camera a direita +0,3s; Approach ativo.")
+    log("Saque concluido; camera original restaurada; Approach ativo.")
     return true
 end
 local function loop(token)
