@@ -1,4 +1,4 @@
-local VERSION = "0.7"
+local VERSION = "0.2.1"
 local G = getgenv and getgenv() or _G
 if G.FolyahFarm and G.FolyahFarm.Stop then pcall(G.FolyahFarm.Stop) end
 local Players, RS, RunService = game:GetService("Players"), game:GetService("ReplicatedStorage"), game:GetService("RunService")
@@ -9,7 +9,6 @@ local HUB = "https://raw.githubusercontent.com/Folyah/robscript/main/SpikeEvolve
 local farm = {run=false, token=0, matchId=nil, rounds=0, retries=0, status="Pronto"}
 G.FolyahFarm = farm
 local down, moving, facingRight, cfgBackup = false, false, false, nil
-local cameraRestore, airFacingRestore = nil, nil
 local function log(s)
     farm.status = s
     warn("[Coliseum Farm] " .. s)
@@ -25,29 +24,13 @@ local function matchIdFrom(obj)
     return nil
 end
 local function release()
-    -- Release the held serve before touching the camera or the other controls.
-    if down then down = false pcall(IC.PrimaryUp) end
-    moving, facingRight = false, false
-    pcall(function() RunService:UnbindFromRenderStep("FolyahFarmRight") end)
-    local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
-    if hum then pcall(function() hum:Move(Vector3.zero, false) end) end
-    if airFacingRestore ~= nil then IC._airFacingXZ = airFacingRestore end
-    airFacingRestore = nil
-    local previous = cameraRestore
-    cameraRestore = nil
-    if previous then
-        pcall(function()
-            local cam = workspace.CurrentCamera
-            if cam and cam == previous.camera then
-                local focus = cam.Focus.Position
-                if previous.distance > 0.2 then
-                    cam.CFrame = CFrame.lookAt(focus - previous.look * previous.distance, focus)
-                else
-                    cam.CFrame = CFrame.lookAt(cam.CFrame.Position, cam.CFrame.Position + previous.look)
-                end
-            end
-        end)
+    if moving or facingRight then
+        moving, facingRight = false, false
+        pcall(function() RunService:UnbindFromRenderStep("FolyahFarmRight") end)
+        local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+        if hum then pcall(function() hum:Move(Vector3.zero, false) end) end
     end
+    if down then down = false pcall(IC.PrimaryUp) end
 end
 local function hubCfg()
     local hub = G.EzeVB
@@ -132,69 +115,60 @@ local function leaveMatch(token)
     return true
 end
 local function serveSetup(token)
-    log("Meu saque: aguardando personagem e controles...")
-    -- The match can report the local serve before the character finishes spawning.
-    -- Require a live character and stable serve state before sending input.
-    local stableSince
-    local ready = waitFor(token, 12, function()
-        if not getMatch() or IC.Serving ~= true or IC.Enabled ~= true then
-            stableSince = nil
-            return nil
-        end
-        local char = LP.Character
-        local hum = char and char:FindFirstChildOfClass("Humanoid")
-        local root = char and char:FindFirstChild("HumanoidRootPart")
-        if not char or not hum or hum.Health <= 0 or not root then
-            stableSince = nil
-            return nil
-        end
-        stableSince = stableSince or os.clock()
-        if os.clock() - stableSince >= 0.45 then return true end
-    end)
-    if not ready then
-        local char = LP.Character
-        log(("Saque ainda nao pronto apos carregar (Serving=%s, Enabled=%s, personagem=%s)."):format(
-            tostring(IC.Serving), tostring(IC.Enabled), tostring(char ~= nil)))
-        return false
-    end
-    log("Personagem pronto; saque para frente...")
+    log("Meu saque: segurando a bola por 3 segundos...")
+    -- v0.2 original mechanics: do not rotate the camera or change serving detection.
     setPlay(false, true)
-    local cam = workspace.CurrentCamera
-    local look = cam and cam.CFrame.LookVector
-    if not look then log("Camera indisponivel") return false end
-    local dir = Vector3.new(look.X, 0, look.Z)
-    if dir.Magnitude < 0.01 then log("Direcao frontal indisponivel") return false end
-    dir = dir.Unit
-    airFacingRestore = IC._airFacingXZ
-    moving, facingRight = false, true
-    RunService:BindToRenderStep("FolyahFarmRight", Enum.RenderPriority.Last.Value + 20, function()
-        if not alive(token) or not facingRight then return end
-        local char = LP.Character
-        local hum = char and char:FindFirstChildOfClass("Humanoid")
-        local root = char and char:FindFirstChild("HumanoidRootPart")
-        if root then
-            root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
-            IC._airFacingXZ = dir
-        end
-        if hum then hum:Move(moving and dir or Vector3.zero, false) end
-    end)
+    local rootTime = os.clock()
     down = true
     local ok,err = pcall(IC.PrimaryDown)
-    if not ok then release() log("Falha ao segurar ataque: " .. tostring(err)) return false end
-    task.wait(0.1)
-    if not alive(token) or not getMatch() then release() return false end
-    local pressedAt = os.clock()
-    moving = true
-    while alive(token) and getMatch() and os.clock() - pressedAt < 3 do task.wait(0.025) end
-    moving = false
+    if not ok then
+        release()
+        log("Falha ao segurar o saque: " .. tostring(err))
+        return false
+    end
+    while alive(token) and getMatch() and os.clock() - rootTime < 3 do
+        task.wait(0.025)
+    end
     if down then down = false pcall(IC.PrimaryUp) end
-    local releasedAt = os.clock()
-    while alive(token) and getMatch() and os.clock() - releasedAt < 0.3 do task.wait(0.025) end
+    if not alive(token) or not getMatch() then release() return false end
+
+    log("Bola solta: andando para frente por 1 segundo...")
+    local cam = workspace.CurrentCamera
+    local look = cam and cam.CFrame.LookVector
+    if not look then
+        release()
+        log("Camera indisponivel para orientar a caminhada.")
+        return false
+    end
+    local dir = Vector3.new(look.X, 0, look.Z)
+    if dir.Magnitude < 0.01 then
+        release()
+        log("Direcao frontal indisponivel.")
+        return false
+    end
+    dir = dir.Unit
+    moving, facingRight = true, true
+    RunService:BindToRenderStep("FolyahFarmRight", Enum.RenderPriority.Last.Value + 20, function()
+        if not alive(token) or not moving then return end
+        local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+        if hum then hum:Move(dir, false) end
+    end)
+    local walkStart = os.clock()
+    while alive(token) and getMatch() and os.clock() - walkStart < 1 do
+        task.wait(0.025)
+    end
     release()
-    if not alive(token) then return false end
+    if not alive(token) or not getMatch() then return false end
+
     setPlay(true)
-    if not getMatch() then return false end
-    log("Saque concluido; Approach ativo.")
+    log("Andou 1s: iniciando salto. Auto Spike + Approach ativos.")
+    local jumped,jumpErr = pcall(IC.JumpDown)
+    if not jumped then
+        log("Falha ao iniciar salto: " .. tostring(jumpErr))
+        return false
+    end
+    task.wait()
+    pcall(IC.JumpUp)
     return true
 end
 local function loop(token)
@@ -223,15 +197,15 @@ local function loop(token)
         end
         farm.rounds += 1
         local m = getMatch()
-        log("Partida iniciada; aguardando o estado do saque...")
+        log("Partida iniciada; verificando sacador...")
         -- Give the match state a small settling window to avoid a false retry
         -- while the local client still has its initial Serving=false.
         local detectedAt = os.clock()
-        local serve = waitFor(token,6,function()
+        local serve = waitFor(token,1.1,function()
             if getMatch() ~= m then return "changed" end
             if IC.Serving == true then return "mine" end
             local elapsed = os.clock() - detectedAt
-            if IC.Serving == false and elapsed >= 1.2 and (IC.Enabled == true or elapsed >= 2.5) then
+            if IC.Serving == false and elapsed >= 0.35 and (IC.Enabled == true or elapsed >= 0.8) then
                 return "theirs"
             end
         end)
