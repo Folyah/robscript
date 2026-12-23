@@ -1,4 +1,4 @@
-local VERSION = "0.5"
+local VERSION = "0.6"
 local G = getgenv and getgenv() or _G
 if G.FolyahFarm and G.FolyahFarm.Stop then pcall(G.FolyahFarm.Stop) end
 local Players, RS, RunService = game:GetService("Players"), game:GetService("ReplicatedStorage"), game:GetService("RunService")
@@ -132,7 +132,32 @@ local function leaveMatch(token)
     return true
 end
 local function serveSetup(token)
-    log("Meu saque: camera e personagem 90 graus a direita por 3s...")
+    log("Meu saque: aguardando personagem e controles...")
+    -- The match can report the local serve before the character finishes spawning.
+    -- Require a live character and stable serve state before sending input.
+    local stableSince
+    local ready = waitFor(token, 12, function()
+        if not getMatch() or IC.Serving ~= true or IC.Enabled ~= true then
+            stableSince = nil
+            return nil
+        end
+        local char = LP.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not char or not hum or hum.Health <= 0 or not root then
+            stableSince = nil
+            return nil
+        end
+        stableSince = stableSince or os.clock()
+        if os.clock() - stableSince >= 0.45 then return true end
+    end)
+    if not ready then
+        local char = LP.Character
+        log(("Saque ainda nao pronto apos carregar (Serving=%s, Enabled=%s, personagem=%s)."):format(
+            tostring(IC.Serving), tostring(IC.Enabled), tostring(char ~= nil)))
+        return false
+    end
+    log("Personagem pronto; iniciando saque para a direita...")
     -- Prevent the Eze Hub aim controller from fighting the right-facing setup.
     setPlay(false, true)
     local cam = workspace.CurrentCamera
