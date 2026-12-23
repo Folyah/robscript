@@ -1,4 +1,4 @@
-local VERSION = "1.6.15"
+local VERSION = "1.6.16"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -34,7 +34,7 @@ local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true,
 pcall(function() for k, v in pairs(Http:JSONDecode(readfile(CFG_FILE))) do if cfg[k] ~= nil then cfg[k] = v end end end)
 local function saveCfg() pcall(function() writefile(CFG_FILE, Http:JSONEncode(cfg)) end) end
 
-local S = { conns = {}, cfg = cfg, aimed = 0, autoSwings = 0, reachHits = 0, bumps = 0, dives = 0, spikeSpeed = 75, scanCost = 0, lastSpot = "-", lastLand = "-" }
+local S = { conns = {}, cfg = cfg, instantDive = false, aimed = 0, autoSwings = 0, reachHits = 0, bumps = 0, dives = 0, spikeSpeed = 75, scanCost = 0, lastSpot = "-", lastLand = "-" }
 G.EzeVB = S
 local function alive() return G.EzeVB == S end
 local function conn(c) table.insert(S.conns, c) return c end
@@ -763,7 +763,7 @@ conn(RunService.Heartbeat:Connect(function()
 		end
 	end
 
-	if not IC.Enabled or IC.Serving or busy or not (cfg.autoBump or cfg.autoDive or cfg.autoMove) then return end
+	if not IC.Enabled or IC.Serving or busy or not (cfg.autoBump or cfg.autoDive or S.instantDive or cfg.autoMove) then return end
 	local M = IC.Match
 	local ok, bi = pcall(IC.BallInfo)
 	if not M or not M.origin or not ok or type(bi) ~= "table" or not bi.live or not bi.traj then return end
@@ -789,22 +789,21 @@ conn(RunService.Heartbeat:Connect(function()
 		end)
 		return
 	end
-	if cfg.autoDive and os.clock() - lastDive > 0.8 then
+	if (cfg.autoDive or S.instantDive) and os.clock() - lastDive > 0.8 then
 		local range = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100)
 		if range <= 0 then return end
 		local now = workspace:GetServerTimeNow()
 		local ballNow = BallMath.PosAt(bi.traj, now)
-		local ballNext = BallMath.PosAt(bi.traj, now + 0.05)
-		-- Estimated speed in km/h; Roblox's usual scale is 0.28 m per stud.
-		local speedKmh = (ballNext - ballNow).Magnitude * 20 * 1.008
-		local fast = speedKmh >= math.clamp(tonumber(cfg.diveSpeedThreshold) or 100, 50, 200)
+		-- Manual override: Z enables immediate dives for any ball in range;
+		-- OFF restores the original timed dive behavior.
+		local fast = S.instantDive
 		local d = flat(land)
 		if d < 5 or d > range then return end
 		if fast then
-			-- Fast balls: trigger once the actual ball is inside the configured reach.
+			-- Manual instant mode: dive once the actual ball enters the configured reach.
 			if flat(ballNow) > range then return end
 		else
-			-- Slow balls: preserve the working v1.6.7 timing and walking checks.
+			-- Manual instant mode OFF: normal timing and walking checks.
 			local walk = hum.WalkSpeed * math.max(left - 0.05, 0)
 			if left > 1.2 or d - 4.5 <= walk then return end
 		end
@@ -915,8 +914,7 @@ toggle(dsec, "Auto Bump", "autoBump")
 toggle(dsec, "Auto Dive", "autoDive")
 dsec:Slider({ name = "Dive Reach (studs)", min = 0, max = 100, default = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100), decimals = 0, Callback = setCfg("diveReach") })
 dsec:Slider({ name = "Dive Reaction (seconds)", min = 0.2, max = 1.2, default = math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2), decimals = 2, Callback = setCfg("diveLead") })
-dsec:Slider({ name = "Instant Above (km/h)", min = 50, max = 200, default = math.clamp(tonumber(cfg.diveSpeedThreshold) or 100, 50, 200), decimals = 0, Callback = setCfg("diveSpeedThreshold") })
-dsec:Label({ name = "Below the speed threshold: timed dive. At or above it: instant dive within range. 100 km/h is an estimated threshold." })
+dsec:Label({ name = "Instant Dive: Z (or the left-screen button) turns immediate dive ON/OFF. OFF uses regular timed dives; ON dives as soon as a valid incoming ball is within reach." })
 dsec:Label({ name = "Reach sets the maximum distance; Reaction determines how early the dive starts. Too early may miss the ball." })
 toggle(dsec, "Auto Move To Ball", "autoMove")
 toggle(dsec, "Infinite Stamina", "infStamina")
@@ -961,7 +959,46 @@ function S.Unload()
 	Config.StepAirFacingXZ = origStep
 	cfg.instantTurn = false
 	pcall(applyTurn)
+	pcall(function() if S.instantGui then S.instantGui:Destroy() S.instantGui = nil end end)
 	pcall(function() Library:Unload() end)
 end
 
 Library:create_notification({ name = "Eze Hub loaded - RightControl to toggle", duration = 4 })
+
+-- Manual Instant Dive control: visible on the left and bound to Z.
+-- This does not alter the saved Auto Dive setting or any other Eze Hub options.
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "FolyahInstantDive"
+screenGui.ResetOnSpawn = false
+screenGui.DisplayOrder = 20
+screenGui.Parent = LP:WaitForChild("PlayerGui")
+S.instantGui = screenGui
+local instantButton = Instance.new("TextButton")
+instantButton.Name = "InstantDiveToggle"
+instantButton.Size = UDim2.fromOffset(144, 52)
+instantButton.Position = UDim2.new(0, 14, 0.52, 0)
+instantButton.TextColor3 = Color3.new(1, 1, 1)
+instantButton.Font = Enum.Font.GothamBold
+instantButton.TextSize = 14
+instantButton.BorderSizePixel = 0
+instantButton.AutoButtonColor = true
+instantButton.Parent = screenGui
+Instance.new("UICorner", instantButton).CornerRadius = UDim.new(0, 9)
+
+local function showInstant()
+    instantButton.Text = S.instantDive and "INSTANT DIVE\nZ | ON" or "INSTANT DIVE\nZ | OFF"
+    instantButton.BackgroundColor3 = S.instantDive
+        and Color3.fromRGB(37, 143, 88)
+        or Color3.fromRGB(112, 61, 61)
+end
+local function toggleInstant()
+    if not alive() then return end
+    S.instantDive = not S.instantDive
+    showInstant()
+end
+showInstant()
+conn(instantButton.MouseButton1Click:Connect(toggleInstant))
+conn(UIS.InputBegan:Connect(function(input, processed)
+    if processed or UIS:GetFocusedTextBox() then return end
+    if input.KeyCode == Enum.KeyCode.Z then toggleInstant() end
+end))
