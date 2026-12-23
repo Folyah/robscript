@@ -965,13 +965,3 @@ function S.Unload()
 end
 
 Library:create_notification({ name = "Eze Hub loaded - RightControl to toggle", duration = 4 })
-
--- Folyah Normal + Coliseum replay: keep all Eze Hub controls untouched.
--- The replay companion only enters the stage and starts a new round after the old one ends.
-task.defer(function()
-    if G.EzeVB ~= S then return end
-    local ok, err = pcall(function()
-        loadstring(game:HttpGet("https://raw.githubusercontent.com/Folyah/robscript/main/ColiseumFarm.lua"))()
-    end)
-    if not ok then warn("[Folyah Replay] Falha ao carregar o replay: " .. tostring(err)) end
-end)
