@@ -1,4 +1,4 @@
-local VERSION = "Replay 1.0"
+local VERSION = "Replay 1.1"
 local G = getgenv and getgenv() or _G
 if G.FolyahFarm and G.FolyahFarm.Stop then pcall(G.FolyahFarm.Stop) end
 -- Clear the obsolete match-ID observer from the old auto-farm if present.
@@ -6,6 +6,7 @@ if G.FolyahFarmHook then G.FolyahFarmHook.observe = nil end
 
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 local LP = Players.LocalPlayer
 local Menu = RS:WaitForChild("VBRemotes"):WaitForChild("Menu")
 local IC = require(RS:WaitForChild("VBClient"):WaitForChild("InputCtl"))
@@ -33,7 +34,7 @@ local function waitFor(token, maxTime, condition)
     while alive(token) and os.clock() - start < maxTime do
         local ok, result = pcall(condition)
         if ok and result then return result end
-        task.wait(0.1)
+        RunService.Heartbeat:Wait()
     end
     return nil
 end
@@ -57,13 +58,13 @@ local function replayLoop(token)
             if not ok or (type(ret) == "table" and ret.success == false) then
                 farm.retries += 1
                 log("Entrada recusada; tentando o replay novamente.")
-                task.wait(4)
+                task.wait(0.5)
                 continue
             end
             if not waitFor(token, 16, getMatch) then
                 farm.retries += 1
                 log("Partida nao apareceu; tentando o replay novamente.")
-                task.wait(4)
+                task.wait(0.5)
                 continue
             end
         end
@@ -73,12 +74,14 @@ local function replayLoop(token)
 
         -- No serve automation, no movement, no camera adjustment,
         -- no automatic spike/jump and no interaction with the Eze Hub.
-        while alive(token) and getMatch() do
-            task.wait(0.2)
+        -- Read match state every frame and replay immediately when it leaves "match".
+        local activeMatch = getMatch()
+        while alive(token) and getMatch() == activeMatch do
+            RunService.Heartbeat:Wait()
         end
         if not alive(token) then break end
-        log("Partida encerrada. Preparando o proximo replay.")
-        task.wait(2.5)
+        log("Partida encerrada ou substituida. Replay imediato.")
+        -- No extra sleep: start the next round as soon as client match state clears.
     end
 end
 
