@@ -1,4 +1,4 @@
-local VERSION = "0.6"
+local VERSION = "0.7"
 local G = getgenv and getgenv() or _G
 if G.FolyahFarm and G.FolyahFarm.Stop then pcall(G.FolyahFarm.Stop) end
 local Players, RS, RunService = game:GetService("Players"), game:GetService("ReplicatedStorage"), game:GetService("RunService")
@@ -31,7 +31,7 @@ local function release()
     pcall(function() RunService:UnbindFromRenderStep("FolyahFarmRight") end)
     local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
     if hum then pcall(function() hum:Move(Vector3.zero, false) end) end
-    if cameraRestore then IC._airFacingXZ = airFacingRestore end
+    if airFacingRestore ~= nil then IC._airFacingXZ = airFacingRestore end
     airFacingRestore = nil
     local previous = cameraRestore
     cameraRestore = nil
@@ -157,40 +157,14 @@ local function serveSetup(token)
             tostring(IC.Serving), tostring(IC.Enabled), tostring(char ~= nil)))
         return false
     end
-    log("Personagem pronto; iniciando saque para a direita...")
-    -- Prevent the Eze Hub aim controller from fighting the right-facing setup.
+    log("Personagem pronto; saque para frente...")
     setPlay(false, true)
     local cam = workspace.CurrentCamera
-    local right = cam and cam.CFrame.RightVector
-    if not right then log("Camera indisponivel") return false end
-    local dir = Vector3.new(right.X, 0, right.Z)
-    if dir.Magnitude < 0.01 then log("Direita da camera indisponivel") return false end
+    local look = cam and cam.CFrame.LookVector
+    if not look then log("Camera indisponivel") return false end
+    local dir = Vector3.new(look.X, 0, look.Z)
+    if dir.Magnitude < 0.01 then log("Direcao frontal indisponivel") return false end
     dir = dir.Unit
-    -- Lock the camera 90 degrees to its original RIGHT, rather than merely
-    -- turning the avatar. The game's serving ray uses the camera viewpoint.
-    local originalLook = cam.CFrame.LookVector
-    local pitch = math.clamp(originalLook.Y, -0.95, 0.95)
-    local horizontal = math.sqrt(1 - pitch * pitch)
-    local cameraLook = Vector3.new(dir.X * horizontal, pitch, dir.Z * horizontal).Unit
-    local focusAtStart = cam.Focus.Position
-    local cameraDistance = (cam.CFrame.Position - focusAtStart).Magnitude
-    local function faceCameraRight()
-        local camera = workspace.CurrentCamera
-        if not camera then return end
-        -- The native camera updates Focus as the player moves. Orbit around
-        -- that moving focus and retain the original viewing pitch/distance.
-        local focus = camera.Focus.Position
-        if cameraDistance > 0.2 then
-            camera.CFrame = CFrame.lookAt(focus - cameraLook * cameraDistance, focus)
-        else
-            camera.CFrame = CFrame.lookAt(camera.CFrame.Position, camera.CFrame.Position + cameraLook)
-        end
-    end
-    cameraRestore = {
-        camera = cam,
-        look = cam.CFrame.LookVector,
-        distance = (cam.CFrame.Position - cam.Focus.Position).Magnitude,
-    }
     airFacingRestore = IC._airFacingXZ
     moving, facingRight = false, true
     RunService:BindToRenderStep("FolyahFarmRight", Enum.RenderPriority.Last.Value + 20, function()
@@ -202,45 +176,25 @@ local function serveSetup(token)
             root.CFrame = CFrame.lookAt(root.Position, root.Position + dir)
             IC._airFacingXZ = dir
         end
-        if hum then
-            if moving then
-                hum:Move(dir, false)
-            else
-                hum:Move(Vector3.zero, false)
-            end
-        end
-        -- RenderPriority.Last runs after the default Roblox camera controller.
-        faceCameraRight()
+        if hum then hum:Move(moving and dir or Vector3.zero, false) end
     end)
-    -- Apply the viewpoint before pressing the serve button, too.
-    faceCameraRight()
+    down = true
     local ok,err = pcall(IC.PrimaryDown)
     if not ok then release() log("Falha ao segurar ataque: " .. tostring(err)) return false end
-    down = true
-    -- Start moving only after the press call succeeds. Keep the hold for the
-    -- full configured interval even if the game's Serving flag changes mid-serve.
     task.wait(0.1)
-    if not alive(token) or not getMatch() then
-        release()
-        return false
-    end
+    if not alive(token) or not getMatch() then release() return false end
     local pressedAt = os.clock()
     moving = true
-    while alive(token) and getMatch() and os.clock() - pressedAt < 3 do
-        task.wait(0.025)
-    end
+    while alive(token) and getMatch() and os.clock() - pressedAt < 3 do task.wait(0.025) end
     moving = false
     if down then down = false pcall(IC.PrimaryUp) end
-    -- Keep the camera aimed right briefly after releasing.
     local releasedAt = os.clock()
     while alive(token) and getMatch() and os.clock() - releasedAt < 0.3 do task.wait(0.025) end
     release()
     if not alive(token) then return false end
-    -- Always restore the hub controls after the serve attempt, including when
-    -- the match state changes during the release window.
     setPlay(true)
     if not getMatch() then return false end
-    log("Saque concluido; camera original restaurada; Approach ativo.")
+    log("Saque concluido; Approach ativo.")
     return true
 end
 local function loop(token)
@@ -269,15 +223,15 @@ local function loop(token)
         end
         farm.rounds += 1
         local m = getMatch()
-        log("Partida iniciada; verificando sacador...")
+        log("Partida iniciada; aguardando o estado do saque...")
         -- Give the match state a small settling window to avoid a false retry
         -- while the local client still has its initial Serving=false.
         local detectedAt = os.clock()
-        local serve = waitFor(token,1.1,function()
+        local serve = waitFor(token,6,function()
             if getMatch() ~= m then return "changed" end
             if IC.Serving == true then return "mine" end
             local elapsed = os.clock() - detectedAt
-            if IC.Serving == false and elapsed >= 0.35 and (IC.Enabled == true or elapsed >= 0.8) then
+            if IC.Serving == false and elapsed >= 1.2 and (IC.Enabled == true or elapsed >= 2.5) then
                 return "theirs"
             end
         end)
