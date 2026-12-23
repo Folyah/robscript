@@ -1,4 +1,4 @@
-local VERSION = "1.6.17"
+local VERSION = "1.6.18"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -842,11 +842,47 @@ conn(RunService.Heartbeat:Connect(function()
 		end
 	end
 
-	if not IC.Enabled or IC.Serving or busy or not (cfg.autoBump or cfg.autoDive or S.instantDive or cfg.autoMove) then return end
+	if not IC.Enabled or IC.Serving then return end
 	local M = IC.Match
 	local ok, bi = pcall(IC.BallInfo)
 	if not M or not M.origin or not ok or type(bi) ~= "table" or not bi.live or not bi.traj then return end
 	if bi.toPlay ~= M.myTeam or IC.GetMode() ~= "ground" then return end
+
+	if S.instantDive then
+		-- React on the first client frame containing a NEW opposing hit.
+		-- No arrival-time check, range threshold, cooldown or deferred task.wait.
+		local enemyHit = bi.team ~= nil and bi.team ~= M.myTeam
+		if not enemyHit and bi.lastHitter then
+			local enemyTeam = M.teams and M.teams[M.myTeam == 1 and 2 or 1]
+			for _, member in ipairs(enemyTeam and enemyTeam.members or {}) do
+				if member.char == bi.lastHitter then enemyHit = true break end
+			end
+		end
+		if not enemyHit or type(bi.traj.T) ~= "number" then return end
+		local stamp = bi.traj.T
+		if S.instantShotMatch == M and S.instantShotT and math.abs(stamp - S.instantShotT) < 0.25 then return end
+		S.instantShotMatch, S.instantShotT = M, stamp
+
+		-- Aim toward the predicted incoming point when available. A missing
+		-- prediction does not delay the instant dive.
+		local landing = incoming(M, bi, M.origin)
+		if typeof(landing) ~= "Vector3" then
+			local projectedOK, projected = pcall(BallMath.PosAt, bi.traj, workspace:GetServerTimeNow() + 0.25)
+			if projectedOK and typeof(projected) == "Vector3" then landing = projected end
+		end
+		moveGoal = nil
+		if typeof(landing) == "Vector3" then
+			local dir = Vector3.new(landing.X - root.Position.X, 0, landing.Z - root.Position.Z)
+			if dir.Magnitude > 0.01 then root.CFrame = CFrame.lookAt(root.Position, root.Position + dir.Unit) end
+		end
+		lastDive = os.clock()
+		local diveOK, diveErr = pcall(IC.Dive)
+		if diveOK then S.dives += 1 else warn("[Eze Hub] Instant Dive: " .. tostring(diveErr)) end
+		return
+	end
+
+	-- Z OFF: preserve the original timed Auto Dive / Auto Bump behavior.
+	if busy or not (cfg.autoBump or cfg.autoDive or cfg.autoMove) then return end
 	local land, left = incoming(M, bi, M.origin)
 	if not land then return end
 	if cfg.autoMove and left <= 3 then moveGoal, moveT = land, os.clock() end
@@ -868,26 +904,15 @@ conn(RunService.Heartbeat:Connect(function()
 		end)
 		return
 	end
-	if (cfg.autoDive or S.instantDive) and os.clock() - lastDive > 0.8 then
+	if cfg.autoDive and os.clock() - lastDive > 0.8 then
 		local range = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100)
 		if range <= 0 then return end
-		local now = workspace:GetServerTimeNow()
-		local ballNow = BallMath.PosAt(bi.traj, now)
-		-- Manual override: Z enables immediate dives for any ball in range;
-		-- OFF restores the original timed dive behavior.
-		local fast = S.instantDive
 		local d = flat(land)
 		if d < 5 or d > range then return end
-		if fast then
-			-- Manual instant mode: dive once the actual ball enters the configured reach.
-			if flat(ballNow) > range then return end
-		else
-			-- Manual instant mode OFF: normal timing and walking checks.
-			local walk = hum.WalkSpeed * math.max(left - 0.05, 0)
-			if left > 1.2 or d - 4.5 <= walk then return end
-		end
+		local walk = hum.WalkSpeed * math.max(left - 0.05, 0)
+		if left > 1.2 or d - 4.5 <= walk then return end
 		moveGoal, moveT = land, os.clock()
-		if fast or left <= math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2) then
+		if left <= math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2) then
 			lastDive = os.clock()
 			busy = true
 			local dir = Vector3.new(land.X - root.Position.X, 0, land.Z - root.Position.Z).Unit
@@ -993,7 +1018,7 @@ toggle(dsec, "Auto Bump", "autoBump")
 toggle(dsec, "Auto Dive", "autoDive")
 dsec:Slider({ name = "Dive Reach (studs)", min = 0, max = 100, default = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100), decimals = 0, Callback = setCfg("diveReach") })
 dsec:Slider({ name = "Dive Reaction (seconds)", min = 0.2, max = 1.2, default = math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2), decimals = 2, Callback = setCfg("diveLead") })
-dsec:Label({ name = "Instant Dive: Z (or the left-screen button) turns immediate dive ON/OFF. OFF uses regular timed dives; ON dives as soon as a valid incoming ball is within reach." })
+dsec:Label({ name = "Instant Dive: Z (or the left-screen button) toggles immediate reactions to NEW opponent hits, without waiting for the ball to enter reach. OFF keeps normal timed dives." })
 dsec:Label({ name = "Reach sets the maximum distance; Reaction determines how early the dive starts. Too early may miss the ball." })
 toggle(dsec, "Auto Move To Ball", "autoMove")
 toggle(dsec, "Infinite Stamina", "infStamina")
