@@ -1,4 +1,4 @@
-local VERSION = "1.6.16"
+local VERSION = "1.6.17"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -38,6 +38,85 @@ local S = { conns = {}, cfg = cfg, instantDive = false, aimed = 0, autoSwings = 
 G.EzeVB = S
 local function alive() return G.EzeVB == S end
 local function conn(c) table.insert(S.conns, c) return c end
+
+-- Instant Dive is initialized with the hub core, before the external UI library.
+-- This keeps the shortcut available even if the main UI fails to finish loading.
+local function updateInstantButton()
+    local b = S.instantButton
+    if not b or not b.Parent then return end
+    b.Text = S.instantDive and "INSTANT DIVE\nZ | ON" or "INSTANT DIVE\nZ | OFF"
+    b.BackgroundColor3 = S.instantDive
+        and Color3.fromRGB(37, 143, 88)
+        or Color3.fromRGB(112, 61, 61)
+end
+
+local function toggleInstantDive()
+    if not alive() then return end
+    S.instantDive = not S.instantDive
+    updateInstantButton()
+end
+
+local function ensureInstantButton()
+    if not alive() then return end
+    local playerGui = LP:FindFirstChildOfClass("PlayerGui")
+    if not playerGui then return end
+    if S.instantGui and S.instantGui.Parent == playerGui
+        and S.instantButton and S.instantButton.Parent == S.instantGui then
+        if not S.instantGui.Enabled then S.instantGui.Enabled = true end
+        updateInstantButton()
+        return
+    end
+
+    if S.instantGui then pcall(function() S.instantGui:Destroy() end) end
+    local old = playerGui:FindFirstChild("FolyahInstantDive")
+    if old then old:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "FolyahInstantDive"
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 10000
+    gui.IgnoreGuiInset = true
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Enabled = true
+
+    local button = Instance.new("TextButton")
+    button.Name = "InstantDiveToggle"
+    button.Size = UDim2.fromOffset(144, 52)
+    button.Position = UDim2.new(0, 14, 0.52, 0)
+    button.TextColor3 = Color3.new(1, 1, 1)
+    button.Font = Enum.Font.GothamBold
+    button.TextSize = 14
+    button.BorderSizePixel = 0
+    button.AutoButtonColor = true
+    button.ZIndex = 10
+    button.Parent = gui
+    Instance.new("UICorner", button).CornerRadius = UDim.new(0, 9)
+
+    S.instantGui = gui
+    S.instantButton = button
+    conn(button.MouseButton1Click:Connect(toggleInstantDive))
+    updateInstantButton()
+    gui.Parent = playerGui
+end
+
+-- Bind Z independently of the visual UI: losing the GUI never loses the shortcut.
+conn(UIS.InputBegan:Connect(function(input, processed)
+    if processed or UIS:GetFocusedTextBox() then return end
+    if input.KeyCode == Enum.KeyCode.Z then toggleInstantDive() end
+end))
+
+local firstOK, firstErr = pcall(ensureInstantButton)
+if not firstOK then warn("[Eze Hub] Instant Dive GUI: " .. tostring(firstErr)) end
+
+-- Recreate the button if Roblox or another UI removes it, including on respawns.
+conn(RunService.Heartbeat:Connect(function()
+    if not alive() then return end
+    local now = os.clock()
+    if now < (S.nextInstantUICheck or 0) then return end
+    S.nextInstantUICheck = now + 1
+    local ok, err = pcall(ensureInstantButton)
+    if not ok then warn("[Eze Hub] Instant Dive GUI: " .. tostring(err)) end
+end))
 
 local function geo()
 	local M = IC.Match
@@ -959,46 +1038,9 @@ function S.Unload()
 	Config.StepAirFacingXZ = origStep
 	cfg.instantTurn = false
 	pcall(applyTurn)
-	pcall(function() if S.instantGui then S.instantGui:Destroy() S.instantGui = nil end end)
+	pcall(function() if S.instantGui then S.instantGui:Destroy() S.instantGui = nil S.instantButton = nil end end)
 	pcall(function() Library:Unload() end)
 end
 
 Library:create_notification({ name = "Eze Hub loaded - RightControl to toggle", duration = 4 })
 
--- Manual Instant Dive control: visible on the left and bound to Z.
--- This does not alter the saved Auto Dive setting or any other Eze Hub options.
-local screenGui = Instance.new("ScreenGui")
-screenGui.Name = "FolyahInstantDive"
-screenGui.ResetOnSpawn = false
-screenGui.DisplayOrder = 20
-screenGui.Parent = LP:WaitForChild("PlayerGui")
-S.instantGui = screenGui
-local instantButton = Instance.new("TextButton")
-instantButton.Name = "InstantDiveToggle"
-instantButton.Size = UDim2.fromOffset(144, 52)
-instantButton.Position = UDim2.new(0, 14, 0.52, 0)
-instantButton.TextColor3 = Color3.new(1, 1, 1)
-instantButton.Font = Enum.Font.GothamBold
-instantButton.TextSize = 14
-instantButton.BorderSizePixel = 0
-instantButton.AutoButtonColor = true
-instantButton.Parent = screenGui
-Instance.new("UICorner", instantButton).CornerRadius = UDim.new(0, 9)
-
-local function showInstant()
-    instantButton.Text = S.instantDive and "INSTANT DIVE\nZ | ON" or "INSTANT DIVE\nZ | OFF"
-    instantButton.BackgroundColor3 = S.instantDive
-        and Color3.fromRGB(37, 143, 88)
-        or Color3.fromRGB(112, 61, 61)
-end
-local function toggleInstant()
-    if not alive() then return end
-    S.instantDive = not S.instantDive
-    showInstant()
-end
-showInstant()
-conn(instantButton.MouseButton1Click:Connect(toggleInstant))
-conn(UIS.InputBegan:Connect(function(input, processed)
-    if processed or UIS:GetFocusedTextBox() then return end
-    if input.KeyCode == Enum.KeyCode.Z then toggleInstant() end
-end))
