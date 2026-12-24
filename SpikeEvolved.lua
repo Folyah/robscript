@@ -1,4 +1,4 @@
-local VERSION = "1.6.30"
+local VERSION = "1.6.31"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -1105,6 +1105,38 @@ local function incoming(M, bi, o)
 	end
 end
 
+-- Restrict GLOBAL instant dive to opposing attacks (spike or serve).
+-- Different releases may expose an action name; prefer it when present.
+-- Otherwise use the rally's touch count and serve-position evidence.
+local function opponentSpikeOrServe(M, bi)
+    local traj = bi.traj
+    local action = bi.hitType or bi.lastHitType or bi.hitKind
+        or bi.lastAction or bi.action or (type(traj) == "table"
+            and (traj.hitType or traj.hitKind or traj.action))
+    if type(action) == "string" then
+        local a = string.lower(action):gsub("[%s_%-%>]", "")
+        if a:find("spike", 1, true) or a:find("smash", 1, true)
+            or a:find("serve", 1, true) then return true end
+        if a:find("bump", 1, true) or a:find("pass", 1, true)
+            or a:find("set", 1, true) or a:find("receive", 1, true)
+            or a:find("dig", 1, true) then return false end
+    end
+    local touches = tonumber(bi.touches)
+    if not touches then return false end
+    if touches >= 3 then return true end  -- completed enemy spike
+    if touches > 1 then return false end -- first/second contacts, not spike
+    if touches <= 0 then return true end -- serve before the first rally touch
+    -- Some match versions count the serve as touch #1. A first touch
+    -- qualifies only if the hitter is at the opponent's service line.
+    local hitter = bi.lastHitter
+    local r = hitter and hitter:FindFirstChild("HumanoidRootPart")
+    if not r or not M.origin then return false end
+    local opponentSide = M.myTeam == 1 and 1 or -1
+    local depth = tonumber(M.depth) or 33.5
+    local hitterDepth = (r.Position.X - M.origin.X) * opponentSide
+    return hitterDepth >= depth - 4.5
+end
+
 conn(RunService.Heartbeat:Connect(function()
 	if cfg.infStamina and IC.GetStamina and IC.SetStaminaForTest and IC.GetStamina() < 1 then IC.SetStaminaForTest(1) end
 	local char = LP.Character
@@ -1137,7 +1169,7 @@ conn(RunService.Heartbeat:Connect(function()
 	if not M or not M.origin or not ok or type(bi) ~= "table" then return end
 
 	if S.instantDive then
-		-- GLOBAL trigger: detect an opponent's NEW ball trajectory, even if
+		-- GLOBAL trigger: react only to a NEW opponent SPIKE or SERVE, even if
 		-- toPlay still points to them, the ball is far away, or our mode is
 		-- not "ground". No range, position, travel-time or reception gate.
 		local enemyHit = bi.team ~= nil and bi.team ~= M.myTeam
@@ -1147,7 +1179,8 @@ conn(RunService.Heartbeat:Connect(function()
 				if member.char == bi.lastHitter then enemyHit = true break end end
 		end
 		local traj = bi.traj
-		if not enemyHit or type(traj) ~= "table" or type(traj.T) ~= "number" then return end
+		if not enemyHit or type(traj) ~= "table" or type(traj.T) ~= "number"
+			or not opponentSpikeOrServe(M, bi) then return end
 		local stamp = traj.T
 		-- One dive per opposing hit, never one per heartbeat. A different
 		-- hitter or trajectory timestamp marks the next touch.
@@ -1365,7 +1398,7 @@ toggle(dsec, "Auto Bump", "autoBump")
 toggle(dsec, "Auto Dive", "autoDive")
 dsec:Slider({ name = "Dive Reach (studs)", min = 0, max = 100, default = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100), decimals = 0, Callback = setCfg("diveReach") })
 dsec:Slider({ name = "Dive Reaction (seconds)", min = 0.2, max = 1.2, default = math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2), decimals = 2, Callback = setCfg("diveLead") })
-dsec:Label({ name = "Instant Dive (Z): GLOBAL reaction on a new opponent ball hit, regardless of ball distance, reception assignment, or current mode. It may attempt to dive on hits still on the opponent side; the game can reject dives outside valid states. Z OFF restores normal timed dives." })
+dsec:Label({ name = "Instant Dive (Z): reacts globally and immediately to new OPPONENT SPIKES and SERVES only, not bumps or sets. Uses hit-type metadata if available, otherwise touch count and service-line position. Z OFF restores normal timed dives." })
 dsec:Label({ name = "Reach sets the maximum distance; Reaction determines how early the dive starts. Too early may miss the ball." })
 toggle(dsec, "Auto Move To Ball", "autoMove")
 toggle(dsec, "Infinite Stamina", "infStamina")
