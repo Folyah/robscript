@@ -1,4 +1,4 @@
-local VERSION = "1.6.28"
+local VERSION = "1.6.29"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -1223,7 +1223,7 @@ if queueTp then
 		if state == Enum.TeleportState.Failed then S.queued = false end
 		if state == Enum.TeleportState.Started and cfg.autoReload and alive() and not S.queued then
 			S.queued = true
-			pcall(queueTp, 'loadstring(game:HttpGet("https://raw.githubusercontent.com/mechupacristopher-creator/lua/main/loader.lua"))()')
+			pcall(queueTp, 'loadstring(game:HttpGet("https://raw.githubusercontent.com/Folyah/robscript/main/SpikeEvolved.lua?ts=" .. os.time()))()')
 		end
 	end))
 end
@@ -1374,6 +1374,7 @@ liveLabel(dsec, function() return "Bumps: " .. S.bumps .. "  |  Dives: " .. S.di
 
 local styleTab = win:Tab({ name = "Style", icon = "lucide:zap" })
 local th = styleTab:Section({ name = "Thunder", side = "left" })
+th:Label({ name = "Folyah Normal v" .. VERSION .. " | Thunder" })
 toggle(th, "Auto Double-Tap", "autoThunderTap")
 th:Slider({ name = "Thunder First Jump Lead (s)", min = 0.35, max = 1.8, default = math.clamp(tonumber(cfg.thunderJumpLead) or 1.06, 0.35, 1.8), decimals = 2, Callback = setCfg("thunderJumpLead") })
 th:Slider({ name = "Jump Control Hold Time (s)", min = 0.10, max = 1.20, default = math.clamp(tonumber(cfg.jumpControlHold) or 0.35, 0.10, 1.20), decimals = 2, Callback = setCfg("jumpControlHold") })
