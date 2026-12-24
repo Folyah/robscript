@@ -536,17 +536,13 @@ local function startAzureWithJump()
     if t - lastAzureJump < 0.25 then return end
     local char = LP.Character
     if not char then return end
-    local M = IC.Match
-    if not M then return end
+    -- Manual jumps arm Azure M1 even before a teammate sets the ball.
+    -- No ball-owner gate: the user asked for any manual jump in this mode.
+    if not IC.Match then return end
     local mode = IC.GetMode and IC.GetMode()
     if mode ~= "ground" and mode ~= "air" then return end
     local mods = Config.ComputeTraitModifiers(char) or {}
     if not mods.hasAngelicGrace then return end
-    local ok, bi = pcall(IC.BallInfo)
-    if not ok or type(bi) ~= "table" or not bi.live
-        or bi.toPlay ~= M.myTeam or bi.team ~= M.myTeam
-        or (bi.touches or 0) < 1 or (bi.touches or 0) >= 3
-        or bi.lastHitter == char then return end
     lastAzureJump = t
     local pressed, err = pcall(origDown)
     if pressed then
@@ -1041,12 +1037,16 @@ local function liveLabel(sec, getText)
 	task.spawn(function()
 		local shown
 		while alive() do
-			local ok, text = pcall(getText)
-			if ok and text ~= shown then
-				shown = text
-				pcall(l.set, text)
+			local currentWindow = win.screen and win.screen:FindFirstChild("Window")
+			local visible = currentWindow and currentWindow.Visible
+			if visible then
+				local ok, text = pcall(getText)
+				if ok and text ~= shown then
+					shown = text
+					pcall(l.set, text)
+				end
 			end
-			task.wait(0.3)
+			task.wait(visible and 0.65 or 1.5)
 		end
 	end)
 end
@@ -1075,8 +1075,10 @@ do
             end)
         end
         win.toggle_menu = function(a, b)
-            local state = type(a) == "boolean" and a or b
-            if type(state) ~= "boolean" then state = not main.Visible end
+            local state
+            if type(a) == "boolean" then state = a
+            elseif type(b) == "boolean" then state = b
+            else state = not main.Visible end
             local overlay = screen:FindFirstChild("Overlay")
             if overlay then overlay.Visible = false end
             if visualBlur then visualBlur.Enabled = false end
