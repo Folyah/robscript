@@ -1,4 +1,4 @@
-local VERSION = "1.6.31"
+local VERSION = "1.6.32"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -1105,36 +1105,86 @@ local function incoming(M, bi, o)
 	end
 end
 
--- Restrict GLOBAL instant dive to opposing attacks (spike or serve).
--- Different releases may expose an action name; prefer it when present.
--- Otherwise use the rally's touch count and serve-position evidence.
-local function opponentSpikeOrServe(M, bi)
-    local traj = bi.traj
-    local action = bi.hitType or bi.lastHitType or bi.hitKind
-        or bi.lastAction or bi.action or (type(traj) == "table"
-            and (traj.hitType or traj.hitKind or traj.action))
-    if type(action) == "string" then
-        local a = string.lower(action):gsub("[%s_%-%>]", "")
-        if a:find("spike", 1, true) or a:find("smash", 1, true)
-            or a:find("serve", 1, true) then return true end
-        if a:find("bump", 1, true) or a:find("pass", 1, true)
-            or a:find("set", 1, true) or a:find("receive", 1, true)
-            or a:find("dig", 1, true) then return false end
-    end
-    local touches = tonumber(bi.touches)
-    if not touches then return false end
-    if touches >= 3 then return true end  -- completed enemy spike
-    if touches > 1 then return false end -- first/second contacts, not spike
-    if touches <= 0 then return true end -- serve before the first rally touch
-    -- Some match versions count the serve as touch #1. A first touch
-    -- qualifies only if the hitter is at the opponent's service line.
+-- Instant dive: prefer exact action types; only infer a finished attack
+-- from an observed rally transition, never from the touch count alone.
+local function instantOpponent(M, bi)
     local hitter = bi.lastHitter
-    local r = hitter and hitter:FindFirstChild("HumanoidRootPart")
-    if not r or not M.origin then return false end
-    local opponentSide = M.myTeam == 1 and 1 or -1
+    if not hitter or hitter == LP.Character then return false end
+    local ours = M.teams and M.teams[M.myTeam]
+    for _, m in ipairs(ours and ours.members or {}) do
+        if m.char == hitter then return false end
+    end
+    local theirs = M.teams and M.teams[M.myTeam == 1 and 2 or 1]
+    for _, m in ipairs(theirs and theirs.members or {}) do
+        if m.char == hitter then return true end
+    end
+    return bi.team ~= nil and bi.team ~= M.myTeam
+end
+
+local function observeInstantFlight(M, bi)
+    local traj = bi.traj
+    local stamp = type(traj) == "table" and traj.T or nil
+    local old = S.instantObserved
+    if not old or old.match ~= M then
+        S.instantPrevious = nil
+    elseif old.stamp ~= stamp or old.live ~= (not not bi.live) then
+        S.instantPrevious = old
+    end
+    S.instantObserved = {
+        match = M, stamp = stamp, live = not not bi.live,
+        toPlay = bi.toPlay, touches = tonumber(bi.touches),
+        opponent = instantOpponent(M, bi),
+        toward = type(traj) == "table" and typeof(traj.V) == "Vector3"
+            and traj.V.X * (M.myTeam == 1 and -1 or 1) > 0 or false,
+    }
+    return S.instantPrevious
+end
+
+local instantAttackNames = { spike = true, smash = true, serve = true, jumpserve = true, standingserve = true }
+local instantOtherNames = { pass = true, set = true, receive = true, dig = true, block = true,
+    spikeaim = true, spikestart = true, curveaim = true, servetoss = true, toss = true,
+    receiveserve = true, blockspike = true, serveset = true }
+
+local function opponentSpikeOrServe(M, bi, previous)
+    local traj = bi.traj
+    if not bi.live or type(traj) ~= "table" or not instantOpponent(M, bi) then return false end
+    if typeof(traj.V) ~= "Vector3" then return false end
+    local side = M.myTeam == 1 and -1 or 1
+    if traj.V.X * side <= 0 then return false end
+
+    -- Prefer metadata attached to this flight over potentially stale
+    -- lastAction/lastHitType fields. Unknown types use the conservative gate.
+    local rawAction = traj.hitType or traj.hitKind or traj.action or bi.hitType or bi.hitKind
+    local action = type(rawAction) == "string" and string.lower(rawAction):gsub("[%s_%-%>]", "") or nil
+    if action and instantOtherNames[action] then return false end
+    if action and instantAttackNames[action] then return true end
+    local bump = action == "bump"
+
+    -- Existing receiving-side prediction is evaluated now, not when the
+    -- ball approaches the player. No range or arrival-time threshold.
+    if bi.toPlay ~= M.myTeam then return false end
+    local predictedOK, land = pcall(incoming, M, bi, M.origin)
+    if not predictedOK or not land then return false end
+
+    local touches = tonumber(bi.touches)
+    local rOK, r = pcall(function() return bi.lastHitter:FindFirstChild("HumanoidRootPart") end)
+    if not rOK then r = nil end
     local depth = tonumber(M.depth) or 33.5
-    local hitterDepth = (r.Position.X - M.origin.X) * opponentSide
-    return hitterDepth >= depth - 4.5
+    local atServiceLine = r and (r.Position.X - M.origin.X) * -side >= depth - 4.5
+    -- Actual serves may use the bump verb. Infer one only at the start of
+    -- a rally or after a non-crossing serve toss, from the service line.
+    local rallyStart = previous and (not previous.live or
+        (previous.opponent and previous.touches == 0 and not previous.toward))
+    if atServiceLine and rallyStart and touches and touches >= 0 and touches <= 1 then
+        return true
+    end
+    if bump then return false end
+    -- Missing action type: an enemy setup must have preceded the
+    -- downward crossing attack. A random first/third/zero touch isn't enough.
+    return previous ~= nil and previous.live and previous.opponent
+        and previous.toPlay ~= M.myTeam
+        and previous.touches == 2 and traj.V.Y < 0
+        and (touches == 0 or touches == 3)
 end
 
 conn(RunService.Heartbeat:Connect(function()
@@ -1168,25 +1218,15 @@ conn(RunService.Heartbeat:Connect(function()
 	local ok, bi = pcall(IC.BallInfo)
 	if not M or not M.origin or not ok or type(bi) ~= "table" then return end
 
+	local previous = observeInstantFlight(M, bi)
 	if S.instantDive then
-		-- GLOBAL trigger: react only to a NEW opponent SPIKE or SERVE, even if
-		-- toPlay still points to them, the ball is far away, or our mode is
-		-- not "ground". No range, position, travel-time or reception gate.
-		local enemyHit = bi.team ~= nil and bi.team ~= M.myTeam
-		if not enemyHit and bi.lastHitter then
-			local enemyTeam = M.teams and M.teams[M.myTeam == 1 and 2 or 1]
-			for _, member in ipairs(enemyTeam and enemyTeam.members or {}) do
-				if member.char == bi.lastHitter then enemyHit = true break end end
-		end
+		-- First classified contact, with no proximity or ground-mode wait.
 		local traj = bi.traj
-		if not enemyHit or type(traj) ~= "table" or type(traj.T) ~= "number"
-			or not opponentSpikeOrServe(M, bi) then return end
+		if type(traj) ~= "table" or type(traj.T) ~= "number" then return end
 		local stamp = traj.T
-		-- One dive per opposing hit, never one per heartbeat. A different
-		-- hitter or trajectory timestamp marks the next touch.
-		if S.instantShotMatch == M and S.instantShotT == stamp
-			and S.instantShotHitter == bi.lastHitter then return end
-		S.instantShotMatch, S.instantShotT, S.instantShotHitter = M, stamp, bi.lastHitter
+		if S.instantShotMatch == M and S.instantShotT == stamp then return end
+		if not opponentSpikeOrServe(M, bi, previous) then return end
+		S.instantShotMatch, S.instantShotT = M, stamp
 
 		moveGoal = nil
 		-- Point the dive toward the imminent ball location in one sample.
