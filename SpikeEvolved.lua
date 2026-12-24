@@ -1,4 +1,4 @@
-local VERSION = "1.6.18"
+local VERSION = "1.6.19"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -436,6 +436,14 @@ conn(RunService.Heartbeat:Connect(function(dt)
 	end
 end))
 
+-- Azure's charge percentage is estimated from the same timings used by
+-- the game's Config; charging to 100% includes the full Azure stage.
+local function azureFullChargeTime(mods)
+    local A = Config.AzureDragon or {}
+    local baseCharge = (Config.Charge and Config.Charge.Spike or 0.44) * (mods.spikeChargeMult or 1)
+    return baseCharge + (A.ChargeTime or 0.38)
+end
+
 local swung, peak, azHold = false, 0, nil
 local function swing()
 	swung = true
@@ -550,6 +558,27 @@ conn(RunService.Heartbeat:Connect(function()
 			local r = BallMath.PosAt(traj, t) - root.Position
 			return Vector3.new(r.X, 0, r.Z).Magnitude <= H.JumpServeReachH and r.Y >= H.JumpServeLow and r.Y <= H.JumpServeHigh
 		end
+
+		local serveMods = Config.ComputeTraitModifiers(char) or {}
+		if cfg.azureHold and serveMods.hasAngelicGrace then
+			-- Charge the Azure jump serve after the manual toss and jump.
+			-- Never release before the estimated 100% Azure charge threshold.
+			if not azHold then
+				azHold = os.clock()
+				IC.PrimaryDown()
+				return
+			end
+			local held = os.clock() - azHold
+			if held >= azureFullChargeTime(serveMods) and inReach(now) then
+				azHold = nil
+				swung = true
+				S.autoSwings += 1
+				IC.PrimaryUp()
+			end
+			return
+		end
+
+		-- Non-Azure jump serves keep the original contact timing.
 		if inReach(now) and (ready or not inReach(now + 1 / 20)) then swing() end
 		if close > peak then peak = close end
 		return
@@ -578,7 +607,9 @@ conn(RunService.Heartbeat:Connect(function()
 	local best = ideal or (q >= cfg.minCloseness and qn < q)
 	local leaving = q > 0.05 and qn <= 0.01
 
-	if useReach() and cfg.autoSpike and q <= 0 and not reaching and longReachReady(traj, root, M, reach, low, high) then
+	local azureFull = cfg.azureHold and mods.hasAngelicGrace
+	-- Avoid the Long Reach shortcut releasing an Azure attack before 100%.
+	if not azureFull and useReach() and cfg.autoSpike and q <= 0 and not reaching and longReachReady(traj, root, M, reach, low, high) then
 		local mid = (low + high) / 2
 		local nx = BallMath.PosAt(traj, now + 1 / 30).Y - (root.Position.Y + vel.Y / 30)
 		local _, dy = longReachReady(traj, root, M, reach, low, high)
@@ -593,18 +624,16 @@ conn(RunService.Heartbeat:Connect(function()
 	end
 	if not cfg.autoSpike then return end
 
-	if cfg.azureHold and mods.hasAngelicGrace then
-		local A = Config.AzureDragon or {}
-		local full = (Config.Charge and Config.Charge.Spike or 0.44) * (mods.spikeChargeMult or 1)
-		local dragon = full + (A.ChargeTime or 0.38) * (A.HardHitOvercharge or 0.36) + 0.03
-		local limit = full + (A.HoverLimit or 0.74) - 0.08
+	if azureFull then
 		if not azHold then
 			azHold = os.clock()
 			IC.PrimaryDown()
 			return
 		end
 		local held = os.clock() - azHold
-		if held >= limit or leaving or (held >= dragon and best) then
+		-- Wait for the FULL Azure charge, then release at a valid contact.
+		-- Do not cut the charge short just because the sweet spot is leaving.
+		if held >= azureFullChargeTime(mods) and (best or leaving) and q > 0 then
 			azHold = nil
 			swung = true
 			S.autoSwings += 1
@@ -1035,7 +1064,7 @@ toggle(sn, "Snipe Tech", "snipeTech")
 sn:Label({ name = "Snipe trait only: jump far from the net and the hub snaps you to the ball for the hit, so you get the long-distance power up close. With Auto Approach on it runs back and jumps for you." })
 local az = styleTab:Section({ name = "Azure / Movement", side = "right" })
 toggle(az, "Azure Charge + Release", "azureHold")
-az:Label({ name = "With Auto Spike Timing on: starts charging as you take off and releases in the Dragon zone at the best contact, before the hover runs out." })
+az:Label({ name = "With Auto Spike Timing on: charges toward 100% Azure power for both spikes and jump serves, releasing once full charge and ball contact overlap. Toss and jump manually for serves. If the ball leaves reach before full charge, the attack may miss." })
 az:Slider({ name = "Jump Boost", min = 1, max = 1.5, default = cfg.jumpBoost, decimals = 2, Callback = setCfg("jumpBoost") })
 liveLabel(az, function()
 	local char = LP.Character
