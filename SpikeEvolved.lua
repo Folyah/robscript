@@ -1,4 +1,4 @@
-local VERSION = "1.6.22"
+local VERSION = "1.6.23"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -200,13 +200,6 @@ local function computeSpot()
 	-- Adaptive Defense Aim uses every identified defender (normally two).
 	-- If none are visible, fall back to the proven edge-priority scoring.
 	local adaptive = cfg.edgePriority and cfg.adaptiveDefenseAim and not serving and #foes > 0
-	local meanDefenderDepth = 0
-	if adaptive then
-		for i = 1, #foes do
-			meanDefenderDepth += math.clamp(foes[i].x / math.max(ex, 1), 0, 1)
-		end
-		meanDefenderDepth /= #foes
-	end
 	if S.scanCost > 0.003 then S.coarse = true end
 	local step = S.coarse and 2 or 1
 	local n, bestI, bestScore = 0, nil, nil
@@ -219,6 +212,7 @@ local function computeSpot()
 			local flight = math.sqrt((x - mx) ^ 2 + (z - mz) ^ 2 + cy * cy) / speed
 			local reach, gap, blocked, blockMargin = 99, 60, false, 99
 			local adaptiveReach, adaptiveGap = 99, 60
+			local tacticalDepthBias, tacticalSideBias = 0, 0
 			for i = 1, #foes do
 				local e = foes[i]
 				local d = math.sqrt((e.x - x) ^ 2 + (e.z - z) ^ 2)
@@ -233,6 +227,14 @@ local function computeSpot()
 					local futureDist = math.sqrt((fx - x) ^ 2 + (fz - z) ^ 2)
 					adaptiveGap = math.min(adaptiveGap, futureDist)
 					adaptiveReach = math.min(adaptiveReach, REACT + math.max(0, futureDist - 4.5) / RUN)
+					-- Each defender votes on the WHOLE landing corner.
+					-- Beyond 50% depth: short ball preferred; before 50%:
+					-- back line preferred. Strength grows with distance from 50%.
+					local defenderDepth = math.clamp(fx / math.max(ex, 1), 0, 1)
+					tacticalDepthBias += (defenderDepth - 0.5) * 2
+					-- A defender on the left makes the right side preferable,
+					-- while defenders split across the court balance each other.
+					tacticalSideBias += math.clamp(math.abs(z - fz) / (2 * sz), 0, 1) - 0.5
 				end
 				if not azureOpenOnly and cfg.edgePriority and not serving and (e.x > -1.5 and e.x < 7 or e.nowX > -1.5 and e.nowX < 7) then
 					-- Intercept the shot's corridor where it crosses a net-side blocker.
@@ -298,11 +300,12 @@ local function computeSpot()
 					score = (open and 2000 or 1000)
 						+ math.clamp(margin, -1, 1.2) * 120
 						+ math.min(adaptiveGap, 28) * 1.2
-					-- Deep defenders favor a short ball; net defenders favor
-					-- deep shots. Split defenders are resolved by recovery time.
-					local depthBias = (meanDefenderDepth - 0.5) * 2
-					score += depthBias * (1 - 2 * depthPart) * 30
-					score += edgeAffinity * 3 + cornerAffinity - flight * 1.5
+					-- Combine depth AND opposite sideline for each defender:
+					-- e.g. back-left defender -> short-right landing corner.
+					-- The halfway line flips the preferred front/back direction.
+					score += (tacticalDepthBias / #foes) * (1 - 2 * depthPart) * 155
+					score += (tacticalSideBias / #foes) * 130
+					score += edgeAffinity * 3 + cornerAffinity * 5 - flight * 1.5
 				else
 					-- Legacy behavior remains byte-for-byte equivalent when OFF.
 					local defenseMargin = reach - flight
@@ -1138,7 +1141,7 @@ local sa = atk:Section({ name = "Silent Aim", side = "left" })
 toggle(sa, "Silent Aim", "silentAim")
 toggle(sa, "Prioritize Edges & Corners", "edgePriority")
 toggle(sa, "Adaptive Defense Aim", "adaptiveDefenseAim")
-sa:Label({ name = "Prioritize Edges & Corners preserves net-block avoidance. Adaptive Defense Aim (optional) compares both defenders' current movement and estimated recovery times: deep defenders invite short shots, net defenders invite deep shots, and split defenders leave open sidelines. Turn OFF for the original edge/corner aim." })
+sa:Label({ name = "Adaptive Defense Aim (optional): evaluates BOTH defenders across depth and sideline together. Defender beyond midfield favors the opposite SHORT corner near the net; defender closer to net favors the opposite DEEP corner. Still predicts recovery and avoids blockers. Turn OFF for original aim." })
 toggle(sa, "Aim Serves Too", "aimServe")
 sa:Dropdown({ name = "Aim Style", items = { "Open Spot", "Corners & Lines" }, default = cfg.aimStyle, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
