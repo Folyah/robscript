@@ -1,4 +1,4 @@
-local VERSION = "1.6.27"
+local VERSION = "1.6.28"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -30,7 +30,7 @@ if not loaded then
 	return
 end
 
-local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, thunderJumpLead = 1.06, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, adaptiveDefenseAim = false, smoothAimTurn = true, smoothTurnSpeed = 300, aimStyle = "Open Spot", approachSpikeMode = "Off", azureOpenOnly = false, autoReload = true, infStamina = false, snipeTech = false }
+local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, thunderJumpLead = 1.06, jumpControlHold = 0.35, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, adaptiveDefenseAim = false, smoothAimTurn = true, smoothTurnSpeed = 300, aimStyle = "Open Spot", approachSpikeMode = "Off", azureOpenOnly = false, autoReload = true, infStamina = false, snipeTech = false }
 pcall(function() for k, v in pairs(Http:JSONDecode(readfile(CFG_FILE))) do if cfg[k] ~= nil then cfg[k] = v end end end)
 local function saveCfg() pcall(function() writefile(CFG_FILE, Http:JSONEncode(cfg)) end) end
 
@@ -695,6 +695,11 @@ local function queueThunderTap(char)
     S.tapSeq = (S.tapSeq or 0) + 1
     local seq = S.tapSeq
     local delay = math.clamp(tonumber(cfg.thunderTapT) or 0.43, 0.12, 0.95)
+    -- Jump Control needs the first button press released before the
+    -- next JumpDown. The second press waits if the chosen hold is longer.
+    if mods.hasJumpControl and S.thunderAutoFirstReleaseAt then
+        delay = math.max(delay, S.thunderAutoFirstReleaseAt - now + 0.06)
+    end
     task.delay(delay, function()
         if not alive() or not cfg.autoThunderTap or S.tapSeq ~= seq
             or LP.Character ~= char or not IC.Enabled or IC.Serving then return end
@@ -1017,7 +1022,11 @@ conn(RunService.Heartbeat:Connect(function()
 				RunService.Heartbeat:Wait()
 			end
 			if holdingSet() then return end
-			-- Start the selected attack without a wait after Auto Approach jumps.
+			-- Jump Control must HOLD the first jump button, not pulse it for
+			-- one frame. Mark the release deadline before JumpDown so the
+			-- Thunder double-tap scheduler waits until the first release.
+			local holdTime = mods.hasJumpControl and math.clamp(tonumber(cfg.jumpControlHold) or 0.35, 0.10, 1.20) or nil
+			if holdTime then S.thunderAutoFirstReleaseAt = os.clock() + holdTime end
 			IC.JumpDown()
 			local approachMode = cfg.approachSpikeMode
 			if approachMode == "Fake Spike" then
@@ -1034,8 +1043,13 @@ conn(RunService.Heartbeat:Connect(function()
 					warn("[Eze Hub] Fake Spike start failed: " .. tostring(err))
 				end
 			end
-			task.wait()
+			if holdTime then
+				task.wait(holdTime)
+			else
+				task.wait()
+			end
 			IC.JumpUp()
+			if holdTime then S.thunderAutoFirstReleaseAt = nil end
 			if thunder and not mods.hasJumpControl and not cfg.autoThunderTap then
 				task.wait(cfg.thunderTapT)
 				IC.JumpDown()
@@ -1362,8 +1376,9 @@ local styleTab = win:Tab({ name = "Style", icon = "lucide:zap" })
 local th = styleTab:Section({ name = "Thunder", side = "left" })
 toggle(th, "Auto Double-Tap", "autoThunderTap")
 th:Slider({ name = "Thunder First Jump Lead (s)", min = 0.35, max = 1.8, default = math.clamp(tonumber(cfg.thunderJumpLead) or 1.06, 0.35, 1.8), decimals = 2, Callback = setCfg("thunderJumpLead") })
+th:Slider({ name = "Jump Control Hold Time (s)", min = 0.10, max = 1.20, default = math.clamp(tonumber(cfg.jumpControlHold) or 0.35, 0.10, 1.20), decimals = 2, Callback = setCfg("jumpControlHold") })
 th:Slider({ name = "Thunder Second Tap Delay (s)", min = 0.12, max = 0.95, default = math.clamp(tonumber(cfg.thunderTapT) or 0.43, 0.12, 0.95), decimals = 2, Callback = setCfg("thunderTapT") })
-th:Label({ name = "First Jump Lead: higher starts Auto Approach sooner, with or without Jump Control. Second Tap Delay: seconds after the first jump input (or twoTap cue). Enable Auto Double-Tap to automate it; adjust both in Practice." })
+th:Label({ name = "First Jump Lead: how early Auto Approach jumps. Jump Control Hold: how long it keeps the first jump pressed; 0.35s by default instead of one frame. Second Tap Delay: when the second press starts; if shorter than the first hold, it waits until 0.06s after release. The game must still accept the Thunder double tap with Jump Control." })
 local sn = styleTab:Section({ name = "Snipe", side = "left" })
 toggle(sn, "Snipe Tech", "snipeTech")
 sn:Label({ name = "Snipe trait only: jump far from the net and the hub snaps you to the ball for the hit, so you get the long-distance power up close. With Auto Approach on it runs back and jumps for you." })
