@@ -1,4 +1,4 @@
-local VERSION = "1.6.24"
+local VERSION = "1.6.25"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -143,24 +143,30 @@ local function enemies(o, side, depth, hw)
 	for _, member in ipairs(theirs and theirs.members or {}) do
 		if member.char then opponents[member.char] = true identified = true end
 	end
-	local function scan(parent)
-		for _, m in ipairs(parent:GetChildren()) do
-			local r = m ~= LP.Character and not seen[m] and not teammates[m]
-				and (not identified or opponents[m]) and m:IsA("Model") and m:FindFirstChild("HumanoidRootPart")
-			if r then
-				seen[m] = true
-				local v = r.AssemblyLinearVelocity
-				local pos = r.Position - o
-				local d = r.Position + Vector3.new(v.X, 0, v.Z) * REACT - o
-				if d.X * side > -1.5 and math.abs(d.X) < depth + 12 and math.abs(d.Z) < hw + 12 and math.abs(d.Y) < 40 then
-					table.insert(list, {
-						x = d.X * side, z = d.Z, nowX = pos.X * side, nowZ = pos.Z,
-						vx = v.X * side, vz = v.Z,
-						y = pos.Y, air = pos.Y > 5,
-					})
-				end
-			end
+	local function consider(m)
+		if m == LP.Character or seen[m] or teammates[m] or
+			(identified and not opponents[m]) or not m:IsA("Model") then return end
+		local r = m:FindFirstChild("HumanoidRootPart")
+		if not r then return end
+		seen[m] = true
+		local v = r.AssemblyLinearVelocity
+		local pos = r.Position - o
+		local d = r.Position + Vector3.new(v.X, 0, v.Z) * REACT - o
+		if d.X * side > -1.5 and math.abs(d.X) < depth + 12 and math.abs(d.Z) < hw + 12 and math.abs(d.Y) < 40 then
+			local hum = m:FindFirstChildOfClass("Humanoid")
+			table.insert(list, {
+				x = d.X * side, z = d.Z, nowX = pos.X * side, nowZ = pos.Z,
+				vx = v.X * side, vz = v.Z, y = pos.Y,
+				air = pos.Y > 5 or (hum and hum.FloorMaterial == Enum.Material.Air),
+			})
 		end
+	end
+	-- The match roster is authoritative even when character models are nested.
+	for _, member in ipairs(theirs and theirs.members or {}) do
+		if member.char then consider(member.char) end
+	end
+	local function scan(parent)
+		for _, m in ipairs(parent:GetChildren()) do consider(m) end
 	end
 	scan(workspace)
 	local vc = workspace:FindFirstChild("VBCharacters")
@@ -197,8 +203,8 @@ local function computeSpot()
 	if serving then minX = 16 end
 	local classic = serving or cfg.aimStyle == "Corners & Lines"
 	local high = not serving and meters >= 3.6
-	-- Adaptive Defense Aim uses every identified defender (normally two).
-	-- If none are visible, fall back to the proven edge-priority scoring.
+	-- Re-evaluate every visible defender for each landing spot.
+	-- With no defender model, fall back to edge-priority scoring.
 	local adaptive = cfg.edgePriority and cfg.adaptiveDefenseAim and not serving and #foes > 0
 	if S.scanCost > 0.003 then S.coarse = true end
 	local step = S.coarse and 2 or 1
@@ -211,8 +217,8 @@ local function computeSpot()
 		while z <= sz + 0.001 do
 			local flight = math.sqrt((x - mx) ^ 2 + (z - mz) ^ 2 + cy * cy) / speed
 			local reach, gap, blocked, blockMargin = 99, 60, false, 99
-			local adaptiveReach, adaptiveGap = 99, 60
-			local tacticalDepthBias, tacticalSideBias = 0, 0
+			local adaptiveReach, adaptiveGap, uncovered = 99, 60, 1
+			local blockThreat = 0
 			for i = 1, #foes do
 				local e = foes[i]
 				local d = math.sqrt((e.x - x) ^ 2 + (e.z - z) ^ 2)
@@ -226,37 +232,63 @@ local function computeSpot()
 					local fz = math.clamp(e.z + (e.vz or 0) * lead, -sz, sz)
 					local futureDist = math.sqrt((fx - x) ^ 2 + (fz - z) ^ 2)
 					adaptiveGap = math.min(adaptiveGap, futureDist)
-					adaptiveReach = math.min(adaptiveReach, REACT + math.max(0, futureDist - 4.5) / RUN)
-					-- Each defender votes on the WHOLE landing corner.
-					-- Beyond 50% depth: short ball preferred; before 50%:
-					-- back line preferred. Strength grows with distance from 50%.
-					local defenderDepth = math.clamp(fx / math.max(ex, 1), 0, 1)
-					tacticalDepthBias += (defenderDepth - 0.5) * 2
-					-- A defender on the left makes the right side preferable,
-					-- while defenders split across the court balance each other.
-					tacticalSideBias += math.clamp(math.abs(z - fz) / (2 * sz), 0, 1) - 0.5
+					local recovery = REACT + math.max(0, futureDist - 4.5) / RUN
+					adaptiveReach = math.min(adaptiveReach, recovery)
+					-- Each defender's likely coverage reduces the chance this
+					-- landing spot stays open. The estimate is not a server hit test.
+					local coverage = math.clamp(0.5 - (recovery - flight) / 0.4, 0, 1)
+					uncovered *= 1 - coverage
 				end
-				if not azureOpenOnly and cfg.edgePriority and not serving and (e.x > -1.5 and e.x < 7 or e.nowX > -1.5 and e.nowX < 7) then
-					-- Intercept the shot's corridor where it crosses a net-side blocker.
-					-- Check both current and short-term predicted positions.
+				if adaptive and not azureOpenOnly and (e.x > -1.5 and e.x < 8 or e.nowX > -1.5 and e.nowX < 8) then
+					-- Estimate where a blocker will be when the shot crosses
+					-- their row, using both their present position and velocity.
 					local dx = x - mx
 					if dx > 0.1 then
-						local atX = math.max(0, e.x)
-						local atNowX = math.max(0, e.nowX)
+						local miss, ballHeight = 99, nil
+						local fNow = (e.nowX - mx) / dx
+						if fNow > 0 and fNow < 1 then
+							miss = math.abs(mz + (z - mz) * fNow - e.nowZ)
+							ballHeight = cy * (1 - fNow)
+						end
+						local atX = math.clamp(e.nowX + e.vx * math.min(flight * 0.35, 0.5), 0, 8)
 						local f = (atX - mx) / dx
-						local fn = (atNowX - mx) / dx
-						local miss = 99
-						local ballHeight
+						local crossT = math.clamp(f * flight, 0, 0.5)
+						local projectedX = e.nowX + e.vx * crossT
+						local fCross = (projectedX - mx) / dx
+						if fCross > 0 and fCross < 1 then
+							local projectedZ = e.nowZ + e.vz * crossT
+							local projectedMiss = math.abs(mz + (z - mz) * fCross - projectedZ)
+							if projectedMiss < miss then
+								miss, ballHeight = projectedMiss, cy * (1 - fCross)
+							end
+						end
+						local canReachHeight = ballHeight and
+							ballHeight <= e.y + (e.air and 9 or 15) and
+							ballHeight >= (e.air and e.y - 8 or 0)
+						if canReachHeight then
+							local width = e.air and 6.5 or 4.5
+							local clearance = miss - width
+							blockMargin = math.min(blockMargin, clearance)
+							if e.air and clearance <= 0 then blocked = true end
+							-- A grounded player by the net could jump, but is not
+							-- treated as an airborne blocker yet.
+							local threat = math.clamp((width + 3 - miss) / 3, 0, 1)
+							blockThreat = math.max(blockThreat, threat * (e.air and 1 or 0.45))
+						end
+					end
+				elseif not adaptive and not azureOpenOnly and cfg.edgePriority and not serving and (e.x > -1.5 and e.x < 7 or e.nowX > -1.5 and e.nowX < 7) then
+					-- Preserve existing blocker scoring outside Adaptive Defense Aim.
+					local dx = x - mx
+					if dx > 0.1 then
+						local atX, atNowX = math.max(0, e.x), math.max(0, e.nowX)
+						local f, fn = (atX - mx) / dx, (atNowX - mx) / dx
+						local miss, ballHeight = 99, nil
 						if f > 0 and f < 1 then
-							miss = math.abs(mz + (z - mz) * f - e.z)
-							ballHeight = cy * (1 - f)
+							miss, ballHeight = math.abs(mz + (z - mz) * f - e.z), cy * (1 - f)
 						end
 						if fn > 0 and fn < 1 then
 							local nowMiss = math.abs(mz + (z - mz) * fn - e.nowZ)
-							if nowMiss < miss then
-								miss = nowMiss
-								ballHeight = cy * (1 - fn)
-							end
+							if nowMiss < miss then miss, ballHeight = nowMiss, cy * (1 - fn) end
 						end
 						local canReachHeight = ballHeight and
 							ballHeight <= e.y + (e.air and 9 or 15) and
@@ -268,7 +300,7 @@ local function computeSpot()
 							if clearance <= 0 then blocked = true end
 						end
 					end
-				elseif not azureOpenOnly and e.air and e.x < 5 then
+				elseif not adaptive and not azureOpenOnly and e.air and e.x < 5 then
 					-- Preserve original blocker behavior for legacy aim modes.
 					local f = (e.x - mx) / (x - mx)
 					if f > 0 and f < 1 then
@@ -293,22 +325,14 @@ local function computeSpot()
 				local endAffinity = math.max(math.clamp(1 - frontDist / 3, 0, 1), math.clamp(1 - backDist / 3, 0, 1))
 				local cornerAffinity = sideAffinity * endAffinity
 				if adaptive then
-					-- A landing spot is open only when BOTH defenders are unlikely
-					-- to reach it before the ball lands. No fixed back-corner tier.
+					-- Estimate how likely this shot is to avoid BOTH defenders.
+					-- Only use distance to lines for close calls, never as a tier.
 					local margin = adaptiveReach - flight
-					local open = adaptiveGap >= 5.5 and margin >= 0.06
-					score = (open and 2000 or 1000)
-						+ math.clamp(margin, -1, 1.2) * 120
-						+ math.min(adaptiveGap, 28) * 1.2
-					-- Prefer short net-side shots over sideways corners when the
-					-- defenders are beyond midcourt. Before midfield, go deep.
-					-- Side selection still favors the opposite open lane, but
-					-- no longer overrules the front/back read as often.
-					local depthRead = tacticalDepthBias / #foes
-					score += depthRead * (1 - 2 * depthPart) * 205
-					score += math.max(0, depthRead) * (1 - depthPart) ^ 2 * 100
-					score += (tacticalSideBias / #foes) * 55
-					score += edgeAffinity * 3 + cornerAffinity * 5 - flight * 1.5
+					score = uncovered * 1000
+						+ math.clamp(margin, -1, 1) * 70
+						+ math.min(adaptiveGap, 28) * 0.8
+						- blockThreat * 180 - flight * 10
+						+ edgeAffinity * 1.5 + cornerAffinity * 0.5
 				else
 					-- Legacy behavior remains byte-for-byte equivalent when OFF.
 					local defenseMargin = reach - flight
@@ -342,9 +366,20 @@ local function computeSpot()
 		x = math.min(x + step, ex)
 	end
 	if not bestI or (cfg.edgePriority and bestScore <= -1e7) then S.spot = nil return end
-	local floor = bestScore - (cfg.edgePriority and 0.25 or classic and 2.5 or 0.25)
+	local floor = bestScore - (adaptive and 8 or cfg.edgePriority and 0.25 or classic and 2.5 or 0.25)
 	local jump = S.jumpId or 0
-	if S.pickJump ~= jump or not S.pickSpot then
+	if adaptive then
+		local previous, previousDist = nil, math.huge
+		if S.pickSpot and S.pickJump == jump then
+			for i = 1, n do
+				local d = (candX[i] - S.pickSpot.X) ^ 2 + (candZ[i] - S.pickSpot.Y) ^ 2
+				if d < previousDist then previous, previousDist = i, d end
+			end
+		end
+		local chosen = previous and candS[previous] >= floor and previous or bestI
+		S.pickSpot = Vector2.new(candX[chosen], candZ[chosen])
+		S.pickJump = jump
+	elseif S.pickJump ~= jump or not S.pickSpot then
 		local pool, fresh = {}, {}
 		for i = 1, n do
 			if candS[i] >= floor then
@@ -452,7 +487,7 @@ conn(RunService.Heartbeat:Connect(function(dt)
 		S.scanT = 0
 	end
 	S.wasServing = serving
-	local rate = math.max(grounded and 0.25 or 0.05, S.scanCost * 20)
+	local rate = math.max(grounded and (cfg.adaptiveDefenseAim and 0.1 or 0.25) or 0.05, S.scanCost * 20)
 	if (S.attacking or serving) and now - (S.scanT or 0) >= rate then
 		S.scanT = now
 		pcall(computeSpot)
@@ -1144,7 +1179,7 @@ local sa = atk:Section({ name = "Silent Aim", side = "left" })
 toggle(sa, "Silent Aim", "silentAim")
 toggle(sa, "Prioritize Edges & Corners", "edgePriority")
 toggle(sa, "Adaptive Defense Aim", "adaptiveDefenseAim")
-sa:Label({ name = "Adaptive Defense Aim (optional): prioritizes open SHORT shots near the net over wide corners when defenders are past midfield; if they move toward the net, targets the back instead. Still considers both defenders, the safer sideline, recovery time and blockers. OFF restores original aim." })
+sa:Label({ name = "Adaptive Defense Aim: recalculates open landing spots from both defenders' positions and movement. Chooses the spot they are least likely to reach, including short shots, deep corners and interior gaps; checks airborne blockers along the ball path (except with Azure Open Spot Only). Requires Silent Aim and Prioritize Edges & Corners." })
 toggle(sa, "Aim Serves Too", "aimServe")
 sa:Dropdown({ name = "Aim Style", items = { "Open Spot", "Corners & Lines" }, default = cfg.aimStyle, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
