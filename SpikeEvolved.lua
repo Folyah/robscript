@@ -1,4 +1,4 @@
-local VERSION = "1.6.26"
+local VERSION = "1.6.27"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -30,7 +30,7 @@ if not loaded then
 	return
 end
 
-local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, adaptiveDefenseAim = false, smoothAimTurn = true, smoothTurnSpeed = 300, aimStyle = "Open Spot", approachSpikeMode = "Off", azureOpenOnly = false, autoReload = true, infStamina = false, snipeTech = false }
+local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, thunderJumpLead = 1.06, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, adaptiveDefenseAim = false, smoothAimTurn = true, smoothTurnSpeed = 300, aimStyle = "Open Spot", approachSpikeMode = "Off", azureOpenOnly = false, autoReload = true, infStamina = false, snipeTech = false }
 pcall(function() for k, v in pairs(Http:JSONDecode(readfile(CFG_FILE))) do if cfg[k] ~= nil then cfg[k] = v end end end)
 local function saveCfg() pcall(function() writefile(CFG_FILE, Http:JSONEncode(cfg)) end) end
 
@@ -682,6 +682,35 @@ end
 
 -- Activate an Azure Spike when the actual jump command runs, regardless
 -- of whether it came from Auto Approach or the player's jump key.
+-- Thunder timing also supports Jump Control, which can omit the twoTap cue.
+S.thunderTaps = 0
+local function queueThunderTap(char)
+    if not alive() or not cfg.autoThunderTap or not IC.Enabled or IC.Serving
+        or not char or char ~= LP.Character or S.thunderDispatching then return end
+    local ok, mods = pcall(Config.ComputeTraitModifiers, char)
+    if not ok or type(mods) ~= "table" or not mods.hasThunder then return end
+    local now = os.clock()
+    if now < (S.thunderNextEligible or 0) then return end
+    S.thunderNextEligible = now + 1.1
+    S.tapSeq = (S.tapSeq or 0) + 1
+    local seq = S.tapSeq
+    local delay = math.clamp(tonumber(cfg.thunderTapT) or 0.43, 0.12, 0.95)
+    task.delay(delay, function()
+        if not alive() or not cfg.autoThunderTap or S.tapSeq ~= seq
+            or LP.Character ~= char or not IC.Enabled or IC.Serving then return end
+        S.thunderDispatching = true
+        local tapped, err = pcall(IC.JumpDown)
+        if tapped then
+            task.wait()
+            pcall(IC.JumpUp)
+            S.thunderTaps += 1
+        else
+            warn("[Eze Hub] Thunder second tap: " .. tostring(err))
+        end
+        S.thunderDispatching = false
+    end)
+end
+
 local origJumpDown = IC.JumpDown
 local lastAzureJump = 0
 local function startAzureWithJump()
@@ -711,6 +740,16 @@ end
 IC.JumpDown = function(...)
     local results = table.pack(origJumpDown(...))
     pcall(startAzureWithJump)
+    -- Without a twoTap animation, Jump Control uses the first jump input.
+    if cfg.autoThunderTap and not S.thunderDispatching then
+        local char = LP.Character
+        if char then
+            local ok, mods = pcall(Config.ComputeTraitModifiers, char)
+            if ok and type(mods) == "table" and mods.hasThunder and mods.hasJumpControl then
+                queueThunderTap(char)
+            end
+        end
+    end
     return table.unpack(results, 1, results.n)
 end
 
@@ -722,6 +761,13 @@ local function watchAzureManualJump(char)
     conn(hum.StateChanged:Connect(function(_, state)
         if state == Enum.HumanoidStateType.Jumping then
             pcall(startAzureWithJump)
+            -- Fallback for native manual jump calls bypassing IC.JumpDown.
+            if cfg.autoThunderTap then
+                local ok, mods = pcall(Config.ComputeTraitModifiers, char)
+                if ok and type(mods) == "table" and mods.hasThunder and mods.hasJumpControl then
+                    queueThunderTap(char)
+                end
+            end
         end
     end))
 end
@@ -830,22 +876,12 @@ conn(RunService.Heartbeat:Connect(function()
 	if best or leaving then swing() end
 end))
 
-S.thunderTaps = 0
 local function hookChar(char)
-	conn(char:GetAttributeChangedSignal("ApproachAnim"):Connect(function()
-		if not cfg.autoThunderTap or char:GetAttribute("ApproachAnim") ~= "twoTap" then return end
-		local mods = Config.ComputeTraitModifiers(char) or {}
-		if not mods.hasThunder or mods.hasJumpControl then return end
-		S.tapSeq = (S.tapSeq or 0) + 1
-		local seq = S.tapSeq
-		task.delay(cfg.thunderTapT, function()
-			if not alive() or S.tapSeq ~= seq or char:GetAttribute("ApproachAnim") ~= "twoTap" then return end
-			IC.JumpDown()
-			task.wait()
-			IC.JumpUp()
-			S.thunderTaps += 1
-		end)
-	end))
+    conn(char:GetAttributeChangedSignal("ApproachAnim"):Connect(function()
+        if cfg.autoThunderTap and char:GetAttribute("ApproachAnim") == "twoTap" then
+            queueThunderTap(char)
+        end
+    end))
 end
 if LP.Character then hookChar(LP.Character) end
 conn(LP.CharacterAdded:Connect(hookChar))
@@ -961,11 +997,12 @@ conn(RunService.Heartbeat:Connect(function()
 	local dt = bi.traj.T + tc - workspace:GetServerTimeNow()
 	if dt <= 0 then return end
 	local mods = Config.ComputeTraitModifiers(char) or {}
-	local thunder = mods.hasThunder and not mods.hasJumpControl
+	local thunder = mods.hasThunder == true
 	local spot = Vector3.new(p.X - side * 1, 0, p.Z)
 	local snipe = sniping()
 	if snipe then spot = Vector3.new(M.origin.X - side * math.min((M.depth or 33.5) - 1, math.abs(p.X - M.origin.X) + 27), 0, p.Z) end
-	local lead = cfg.jumpLead + (thunder and 0.44 or 0)
+	-- Thunder uses its own adjustable timing, even with Jump Control.
+	local lead = thunder and math.clamp(tonumber(cfg.thunderJumpLead) or 1.06, 0.35, 1.8) or cfg.jumpLead
 	local runUp = mods.hasBeastPounce and 14 or 0
 	local goal = (runUp > 0 and dt > lead + 0.75) and spot - Vector3.new(side * runUp, 0, 0) or spot
 	moveGoal, moveT = goal, os.clock()
@@ -999,7 +1036,7 @@ conn(RunService.Heartbeat:Connect(function()
 			end
 			task.wait()
 			IC.JumpUp()
-			if thunder and not cfg.autoThunderTap then
+			if thunder and not mods.hasJumpControl and not cfg.autoThunderTap then
 				task.wait(cfg.thunderTapT)
 				IC.JumpDown()
 				task.wait()
@@ -1299,7 +1336,7 @@ st:Dropdown({ name = "Hold Set To Pause Approach", items = { "Q", "E", "F", "R",
 end })
 st:Label({ name = "Holding the set key pauses Auto Approach movement and automatic jumps. Default: Q." })
 st:Slider({ name = "Jump Lead (s)", min = 0.35, max = 0.9, default = cfg.jumpLead, decimals = 2, Callback = setCfg("jumpLead") })
-st:Label({ name = "Runs under your set and jumps on time for your style: Thunder taps early for the perfect double-tap, Beast Pounce starts from the back to build momentum." })
+st:Label({ name = "Jump Lead applies to styles other than Thunder. Thunder First Jump Lead is under Style > Thunder. Beast Pounce begins farther back for momentum." })
 toggle(st, "Long Reach", "longReach")
 st:Slider({ name = "Reach Range", min = 8, max = 30, default = cfg.reachRange, decimals = 0, Callback = setCfg("reachRange") })
 st:Label({ name = "Hits the ball from far away in the air by snapping next to it for the contact and back. With Auto Spike Timing on it waits for the highest contact in range; otherwise it fires when you click." })
@@ -1323,9 +1360,10 @@ liveLabel(dsec, function() return "Bumps: " .. S.bumps .. "  |  Dives: " .. S.di
 
 local styleTab = win:Tab({ name = "Style", icon = "lucide:zap" })
 local th = styleTab:Section({ name = "Thunder", side = "left" })
-toggle(th, "Auto Double-Tap (perfect)", "autoThunderTap")
-th:Slider({ name = "Second Tap Delay (s)", min = 0.36, max = 0.52, default = cfg.thunderTapT, decimals = 2, Callback = setCfg("thunderTapT") })
-th:Label({ name = "Tap jump once. The hub presses the second tap at the perfect moment for the +48% Thunder jump." })
+toggle(th, "Auto Double-Tap", "autoThunderTap")
+th:Slider({ name = "Thunder First Jump Lead (s)", min = 0.35, max = 1.8, default = math.clamp(tonumber(cfg.thunderJumpLead) or 1.06, 0.35, 1.8), decimals = 2, Callback = setCfg("thunderJumpLead") })
+th:Slider({ name = "Thunder Second Tap Delay (s)", min = 0.12, max = 0.95, default = math.clamp(tonumber(cfg.thunderTapT) or 0.43, 0.12, 0.95), decimals = 2, Callback = setCfg("thunderTapT") })
+th:Label({ name = "First Jump Lead: higher starts Auto Approach sooner, with or without Jump Control. Second Tap Delay: seconds after the first jump input (or twoTap cue). Enable Auto Double-Tap to automate it; adjust both in Practice." })
 local sn = styleTab:Section({ name = "Snipe", side = "left" })
 toggle(sn, "Snipe Tech", "snipeTech")
 sn:Label({ name = "Snipe trait only: jump far from the net and the hub snaps you to the ball for the hit, so you get the long-distance power up close. With Auto Approach on it runs back and jumps for you." })
