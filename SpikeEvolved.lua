@@ -1,4 +1,4 @@
-local VERSION = "1.6.20"
+local VERSION = "1.6.21"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -30,7 +30,7 @@ if not loaded then
 	return
 end
 
-local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, smoothAimTurn = true, smoothTurnSpeed = 300, aimStyle = "Open Spot", approachSpikeMode = "Off", autoReload = true, infStamina = false, snipeTech = false }
+local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, smoothAimTurn = true, smoothTurnSpeed = 300, aimStyle = "Open Spot", approachSpikeMode = "Off", azureOpenOnly = false, autoReload = true, infStamina = false, snipeTech = false }
 pcall(function() for k, v in pairs(Http:JSONDecode(readfile(CFG_FILE))) do if cfg[k] ~= nil then cfg[k] = v end end end)
 local function saveCfg() pcall(function() writefile(CFG_FILE, Http:JSONEncode(cfg)) end) end
 
@@ -190,6 +190,9 @@ local function computeSpot()
 	local speed = math.max(S.spikeSpeed, 30)
 	local netClear = Config.NetHeight + Config.Ball.Radius + 1.6
 	local serving = IC.Serving == true
+	-- Azure Spike: optionally target vacant landing spots without solving
+	-- a path around net-side defenders; legal net clearance still applies.
+	local azureOpenOnly = cfg.azureOpenOnly and cfg.approachSpikeMode == "Azure Spike"
 	if serving then minX = 16 end
 	local classic = serving or cfg.aimStyle == "Corners & Lines"
 	local high = not serving and meters >= 3.6
@@ -209,7 +212,7 @@ local function computeSpot()
 				local d = math.sqrt((e.x - x) ^ 2 + (e.z - z) ^ 2)
 				if d < gap then gap = d end
 				local t = REACT + math.max(0, d - 4.5) / RUN
-				if cfg.edgePriority and not serving and (e.x > -1.5 and e.x < 7 or e.nowX > -1.5 and e.nowX < 7) then
+				if not azureOpenOnly and cfg.edgePriority and not serving and (e.x > -1.5 and e.x < 7 or e.nowX > -1.5 and e.nowX < 7) then
 					-- Intercept the shot's corridor where it crosses a net-side blocker.
 					-- Check both current and short-term predicted positions.
 					local dx = x - mx
@@ -241,7 +244,7 @@ local function computeSpot()
 							if clearance <= 0 then blocked = true end
 						end
 					end
-				elseif e.air and e.x < 5 then
+				elseif not azureOpenOnly and e.air and e.x < 5 then
 					-- Preserve original blocker behavior for legacy aim modes.
 					local f = (e.x - mx) / (x - mx)
 					if f > 0 and f < 1 then
@@ -522,6 +525,58 @@ IC.PrimaryUp = function(...)
 	return origUp(...)
 end
 
+-- Activate an Azure Spike when the actual jump command runs, regardless
+-- of whether it came from Auto Approach or the player's jump key.
+local origJumpDown = IC.JumpDown
+local lastAzureJump = 0
+local function startAzureWithJump()
+    if not alive() or cfg.approachSpikeMode ~= "Azure Spike" or not IC.Enabled or IC.Serving then return end
+    if azHold or reaching then return end
+    local t = os.clock()
+    if t - lastAzureJump < 0.25 then return end
+    local char = LP.Character
+    if not char then return end
+    local M = IC.Match
+    if not M then return end
+    local mode = IC.GetMode and IC.GetMode()
+    if mode ~= "ground" and mode ~= "air" then return end
+    local mods = Config.ComputeTraitModifiers(char) or {}
+    if not mods.hasAngelicGrace then return end
+    local ok, bi = pcall(IC.BallInfo)
+    if not ok or type(bi) ~= "table" or not bi.live
+        or bi.toPlay ~= M.myTeam or bi.team ~= M.myTeam
+        or (bi.touches or 0) < 1 or (bi.touches or 0) >= 3
+        or bi.lastHitter == char then return end
+    lastAzureJump = t
+    local pressed, err = pcall(origDown)
+    if pressed then
+        azHold = os.clock()
+        approachActionAt, approachActionMode = azHold, "Azure Spike"
+    else
+        warn("[Eze Hub] Azure Spike jump charge failed: " .. tostring(err))
+    end
+end
+
+IC.JumpDown = function(...)
+    local results = table.pack(origJumpDown(...))
+    pcall(startAzureWithJump)
+    return table.unpack(results, 1, results.n)
+end
+
+-- Fallback for games which dispatch the jump through an internal InputCtl
+-- function rather than through the public IC.JumpDown member.
+local function watchAzureManualJump(char)
+    local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+    if not hum or not alive() then return end
+    conn(hum.StateChanged:Connect(function(_, state)
+        if state == Enum.HumanoidStateType.Jumping then
+            pcall(startAzureWithJump)
+        end
+    end))
+end
+if LP.Character then task.spawn(watchAzureManualJump, LP.Character) end
+conn(LP.CharacterAdded:Connect(watchAzureManualJump))
+
 conn(RunService.Heartbeat:Connect(function()
 	local mode = IC.GetMode and IC.GetMode()
 	if mode ~= "air" and mode ~= "serveAir" and mode ~= "serveToss" then
@@ -770,16 +825,7 @@ conn(RunService.Heartbeat:Connect(function()
 			-- Start the selected attack without a wait after Auto Approach jumps.
 			IC.JumpDown()
 			local approachMode = cfg.approachSpikeMode
-			if approachMode == "Azure Spike" and mods.hasAngelicGrace then
-				-- Preserve v1.6.18 Azure charge/release timing; just start earlier.
-				local started, err = pcall(origDown)
-				if started then
-					azHold = os.clock()
-					approachActionAt, approachActionMode = azHold, "Azure Spike"
-				else
-					warn("[Eze Hub] Azure Spike start failed: " .. tostring(err))
-				end
-			elseif approachMode == "Fake Spike" then
+			if approachMode == "Fake Spike" then
 				-- Press immediately and release one frame later.
 				local started, err = pcall(origDown)
 				if started then
@@ -1007,6 +1053,38 @@ end
 
 local win = Library:window({ name = "Eze Hub" })
 
+-- Lightweight menu open/close: the external UI library animates UIScale
+-- and may enable a BlurEffect. Direct visibility avoids the expensive
+-- animation/layout work when opening or minimizing the menu.
+do
+    local screen = win.screen
+    local main = screen and screen:FindFirstChild("Window")
+    if main then
+        local visualBlur = game:GetService("Lighting"):FindFirstChild("EzeBlur")
+        if visualBlur then visualBlur.Enabled = false end
+        local uiScale = main:FindFirstChildOfClass("UIScale")
+        if uiScale then
+            local desiredScale = 1
+            pcall(function()
+                local settings = Http:JSONDecode(readfile("eze_ui.json"))
+                desiredScale = math.clamp(tonumber(settings.scale) or 100, 70, 130) / 100
+            end)
+            -- Cancel the loading tween by giving UIScale a zero-time tween.
+            pcall(function()
+                game:GetService("TweenService"):Create(uiScale, TweenInfo.new(0), { Scale = desiredScale }):Play()
+            end)
+        end
+        win.toggle_menu = function(a, b)
+            local state = type(a) == "boolean" and a or b
+            if type(state) ~= "boolean" then state = not main.Visible end
+            local overlay = screen:FindFirstChild("Overlay")
+            if overlay then overlay.Visible = false end
+            if visualBlur then visualBlur.Enabled = false end
+            main.Visible = state
+        end
+    end
+end
+
 local atk = win:Tab({ name = "Attack", icon = "lucide:crosshair" })
 local sa = atk:Section({ name = "Silent Aim", side = "left" })
 toggle(sa, "Silent Aim", "silentAim")
@@ -1037,7 +1115,7 @@ st:Dropdown({ name = "Approach Jump Spike", items = { "Off", "Azure Spike", "Fak
 		if cfg.approachSpikeMode ~= v then cfg.approachSpikeMode = v saveCfg() end
 	end
 end })
-st:Label({ name = "Off: original Auto Approach. Azure Spike: hold attack from the instant the approach jumps (Azure trait); the original Azure timing releases it. Fake Spike: tap attack as the jump begins, before the usual Auto Spike timing. Choose only one." })
+st:Label({ name = "Off: original Auto Approach. Azure Spike: hold M1 on both automatic and manual jumps (Azure trait) and use original charge/release timing. Fake Spike: tap M1 when Auto Approach jumps. Choose only one." })
 st:Dropdown({ name = "Hold Set To Pause Approach", items = { "Q", "E", "F", "R", "MouseButton2" }, default = cfg.setHoldKey, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
 	if v and cfg.setHoldKey ~= v then cfg.setHoldKey = v saveCfg() end
@@ -1076,6 +1154,8 @@ toggle(sn, "Snipe Tech", "snipeTech")
 sn:Label({ name = "Snipe trait only: jump far from the net and the hub snaps you to the ball for the hit, so you get the long-distance power up close. With Auto Approach on it runs back and jumps for you." })
 local az = styleTab:Section({ name = "Azure / Movement", side = "right" })
 toggle(az, "Azure Charge + Release", "azureHold")
+toggle(az, "Azure Open Spot Only", "azureOpenOnly")
+az:Label({ name = "With Approach Jump Spike = Azure Spike, Open Spot Only aims where defenders are absent without checking the spike path against net-side blockers. OFF keeps the original blocker avoidance. Azure Spike also holds M1 from manual jumps." })
 az:Label({ name = "With Auto Spike Timing on: starts charging as you take off and releases in the Dragon zone at the best contact, before the hover runs out." })
 az:Slider({ name = "Jump Boost", min = 1, max = 1.5, default = cfg.jumpBoost, decimals = 2, Callback = setCfg("jumpBoost") })
 liveLabel(az, function()
@@ -1101,7 +1181,7 @@ function S.Unload()
 	for _, c in ipairs(S.conns) do pcall(function() c:Disconnect() end) end
 	pcall(function() RunService:UnbindFromRenderStep("EzeVBMove") end)
 	if azHold then azHold = nil pcall(origUp) end
-	IC.PrimaryDown, IC.PrimaryUp = origDown, origUp
+	IC.PrimaryDown, IC.PrimaryUp, IC.JumpDown = origDown, origUp, origJumpDown
 	Config.StepAirFacingXZ = origStep
 	cfg.instantTurn = false
 	pcall(applyTurn)
