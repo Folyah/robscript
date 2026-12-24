@@ -1,4 +1,4 @@
-local VERSION = "1.6.33"
+local VERSION = "1.6.34"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -1265,6 +1265,123 @@ local instantOtherNames = { pass = true, set = true, receive = true, dig = true,
     spikeaim = true, spikestart = true, curveaim = true, servetoss = true, toss = true,
     receiveserve = true, blockspike = true, serveset = true }
 
+-- The point boundary is independent of the ball's possibly delayed ownership.
+-- This path only recognizes the first service flight, not ordinary rally hits.
+local function serveState(M)
+    if not S.serveState or S.serveState.match ~= M then
+        S.serveState = {match = M}
+    end
+    return S.serveState
+end
+
+local function armServe(M, source, stamp)
+    local a = serveState(M)
+    a.armed, a.source, a.at, a.blocked = true, source, workspace:GetServerTimeNow(), stamp
+    a.toss, a.hit, a.reason, a.hitActive = nil, nil, nil, nil
+end
+
+local function serveRole(M, hitter)
+    if not hitter then return "nil" end
+    if hitter == LP.Character then return "ours" end
+    for _, m in ipairs(M.teams and M.teams[M.myTeam] and M.teams[M.myTeam].members or {}) do
+        if m.char == hitter then return "ours" end
+    end
+    local theirs = M.teams and M.teams[M.myTeam == 1 and 2 or 1]
+    for _, m in ipairs(theirs and theirs.members or {}) do
+        if m.char == hitter then return "theirs" end
+    end
+    return "unknown"
+end
+
+local function observeServe(M, bi)
+    local a = serveState(M)
+    local now = workspace:GetServerTimeNow()
+    if type(bi) ~= "table" then
+        a.missingSince = a.missingSince or now
+        return false
+    end
+    local traj = bi.traj
+    local stamp = type(traj) == "table" and traj.T or nil
+    local missing = a.missingSince and now - a.missingSince >= 0.5
+    a.missingSince = nil
+    if bi.live == false and a.lastLive ~= false and (a.hit == nil or a.hit ~= stamp) and not a.armed then
+        armServe(M, "dead ball", stamp)
+    elseif missing and a.lastLive == true and not a.armed and stamp ~= a.lastStamp then
+        armServe(M, "ball gap", a.lastStamp)
+    end
+    if bi.live ~= nil then a.lastLive = bi.live == true end
+    if stamp then a.lastStamp = stamp end
+    if a.armed and now - a.at > 45 then a.armed = false end
+    if type(stamp) ~= "number" or typeof(traj.V) ~= "Vector3" then return false end
+    if a.hit == stamp then return a.hitActive == true and now - stamp <= 2 end
+    if not a.armed or stamp == a.blocked then return false end
+    if now - stamp > 2 or stamp - now > 0.4 then return false end
+
+    local ok, launch = pcall(BallMath.PosAt, traj, stamp)
+    if not ok or typeof(launch) ~= "Vector3" then return false end
+    local side = M.myTeam == 1 and 1 or -1
+    local depth = tonumber(M.depth) or 33.5
+    local from = (launch.X - M.origin.X) * side
+    local vx = traj.V.X * side
+    local role = serveRole(M, bi.lastHitter)
+    local hitterDepth = serviceDepth(M, bi.lastHitter)
+    local raw = traj.hitType or traj.hitKind or traj.action
+    local action = type(raw) == "string" and raw:lower():gsub("[%s_%-%>]", "") or nil
+    local touches = tonumber(bi.touches)
+    local tossAction = action == "servetoss" or action == "toss"
+    -- Only preserve a toss on the service side. It may have no hitter or count.
+    if from >= depth - 5 and (math.abs(vx) <= 6 or tossAction) then
+        if not a.toss or a.toss.stamp ~= stamp then
+            a.toss = {stamp = stamp, depth = from, at = now}
+        end
+        return false
+    end
+    if math.abs(vx) <= 6 or tossAction then return false end
+    local enemyLaunch = from >= depth - (a.toss and now - a.toss.at <= 5 and a.toss.stamp ~= stamp and 12 or 7)
+        or (role == "theirs" and from >= depth - 12 and hitterDepth and hitterDepth >= depth - 5)
+    local ownLaunch = from <= -(depth - 7)
+    local explicitOther = action and instantOtherNames[action] == true
+    -- A genuine launch must travel inward from a service position. The
+    -- first shot (from either team) consumes the token, including Z OFF.
+    if not (enemyLaunch or ownLaunch or bi.live == true) then return false end
+    -- Do not consume the token on a low dead-ball tail or non-live setup.
+    if bi.live ~= true and (launch.Y - M.origin.Y < 1.5 or explicitOther) then return false end
+    a.armed = false
+    if not enemyLaunch or vx >= -6 or explicitOther then return false end
+    if a.source == "ball gap" and ((touches and touches > 1) or (from < depth - 3 and not a.toss)
+        or (role ~= "theirs" and not a.toss and (bi.team == nil or bi.team == M.myTeam))) then return false end
+    -- A roster hit on our own half can be stale across points. A nearby
+    -- own hitter, however, is affirmative evidence that this is not theirs.
+    if role == "ours" and (not hitterDepth or math.abs(hitterDepth - from) < 12) then return false end
+    -- Fresh launches from the service zone can precede the live bit.
+    a.hit, a.reason, a.hitActive = stamp, "serve: " .. a.source, S.instantDive == true
+    return a.hitActive
+end
+
+-- Local, bounded diagnostic for real-game verification. No player names
+-- or external upload; the user can copy it explicitly from Defense.
+local function recordServeTrace(M, bi, result, diveResult)
+    if not S.instantDive or type(bi) ~= "table" then return end
+    local a = serveState(M)
+    local tr = type(bi.traj) == "table" and bi.traj or {}
+    local v = typeof(tr.V) == "Vector3" and tr.V or nil
+    local ok, p = pcall(BallMath.PosAt, tr, tr.T)
+    local x = ok and typeof(p) == "Vector3" and (p.X-M.origin.X)*(M.myTeam==1 and 1 or -1) or nil
+    local action = tr.hitType or tr.hitKind or tr.action or bi.hitType or bi.hitKind or bi.lastHitType or bi.lastAction
+    local modeOK, mode = pcall(IC.GetMode)
+    local line = string.format("T=%s live=%s team=%s toPlay=%s touches=%s hitter=%s act=%s X=%s Vx=%s Vy=%s arm=%s enabled=%s serving=%s mode=%s result=%s",
+        tostring(tr.T), tostring(bi.live), tostring(bi.team), tostring(bi.toPlay), tostring(bi.touches),
+        serveRole(M, bi.lastHitter), type(action) == "string" and action:sub(1,30) or type(action),
+        x and string.format("%.1f",x) or "-", v and string.format("%.1f",v.X) or "-", v and string.format("%.1f",v.Y) or "-",
+        a.armed and a.source or "-", tostring(IC.Enabled), tostring(IC.Serving), modeOK and tostring(mode) or "-", tostring(result or "-"))
+    if diveResult ~= nil then line = line .. " dive=" .. tostring(diveResult) end
+    if line == S.lastServeTrace then return end
+    S.lastServeTrace = line
+    S.serveTrace = S.serveTrace or {}
+    table.insert(S.serveTrace, line)
+    if #S.serveTrace > 60 then table.remove(S.serveTrace, 1) end
+end
+
 local function opponentSpikeOrServe(M, bi, previous)
     local traj = bi.traj
     if not bi.live or type(traj) ~= "table" or not instantOpponent(M, bi) then return false end
@@ -1342,17 +1459,24 @@ conn(RunService.Heartbeat:Connect(function()
 
 	local M = IC.Match
 	local ok, bi = pcall(IC.BallInfo)
-	if not M or not M.origin or not ok or type(bi) ~= "table" then return end
+	if not M or not M.origin then return end
+	local service = observeServe(M, ok and bi or nil)
+	if not ok or type(bi) ~= "table" then return end
 
 	local previous = observeInstantFlight(M, bi)
-	if not IC.Enabled or IC.Serving then return end
+	if not IC.Enabled or IC.Serving then
+		recordServeTrace(M, bi, "controller blocked")
+		return
+	end
 	if S.instantDive then
 		-- First classified contact, with no proximity or ground-mode wait.
 		local traj = bi.traj
 		if type(traj) ~= "table" or type(traj.T) ~= "number" then return end
 		local stamp = traj.T
 		if S.instantShotMatch == M and S.instantShotT == stamp then return end
-		if not opponentSpikeOrServe(M, bi, previous) then return end
+		local attack = service or opponentSpikeOrServe(M, bi, previous)
+		if not attack then recordServeTrace(M, bi, "not classified") return end
+		recordServeTrace(M, bi, service and "serve" or "spike/legacy")
 		S.instantShotMatch, S.instantShotT = M, stamp
 		S.instantToss = nil
 
@@ -1366,7 +1490,8 @@ conn(RunService.Heartbeat:Connect(function()
 		end
 		lastDive = os.clock()
 		local diveOK, diveErr = pcall(IC.Dive)
-		if diveOK then S.dives += 1 else warn("[Eze Hub] Instant Dive: " .. tostring(diveErr)) end
+		recordServeTrace(M, bi, service and "serve command" or "spike/legacy command", diveOK and (diveErr == nil and "called (nil)" or tostring(diveErr)) or "error")
+		if diveOK and diveErr ~= false then S.dives += 1 elseif not diveOK then warn("[Eze Hub] Instant Dive: " .. tostring(diveErr)) end
 		return
 	end
 
@@ -1430,9 +1555,12 @@ if queueTp then
 end
 
 conn(Remotes:WaitForChild("Event").OnClientEvent:Connect(function(kind, data)
-	if kind ~= "point" or type(data) ~= "table" or typeof(data.at) ~= "Vector3" then return end
+	if kind ~= "point" then return end
 	local M, o, side = geo()
 	if not M then return end
+	local a = serveState(M)
+	armServe(M, "point event", a.lastStamp)
+	if type(data) ~= "table" or typeof(data.at) ~= "Vector3" then return end
 	S.lastLand = string.format("depth %.1f, side %.1f (%s)", (data.at.X - o.X) * side, data.at.Z - o.Z, data.inCourt and "in" or "out")
 end))
 
@@ -1566,12 +1694,18 @@ toggle(dsec, "Auto Bump", "autoBump")
 toggle(dsec, "Auto Dive", "autoDive")
 dsec:Slider({ name = "Dive Reach (studs)", min = 0, max = 100, default = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100), decimals = 0, Callback = setCfg("diveReach") })
 dsec:Slider({ name = "Dive Reaction (seconds)", min = 0.2, max = 1.2, default = math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2), decimals = 2, Callback = setCfg("diveLead") })
-dsec:Label({ name = "Instant Dive (Z): reacts globally and immediately to new OPPONENT SPIKES and SERVES only, not bumps or sets. Uses hit-type metadata if available, otherwise touch count and service-line position. Z OFF restores normal timed dives." })
+dsec:Label({ name = "Instant Dive (Z): reacts globally and immediately to new OPPONENT SPIKES and SERVES only, not bumps or sets. Uses rally-start and trajectory signals for serves; spike filtering is unchanged. Z OFF restores normal timed dives." })
 dsec:Label({ name = "Reach sets the maximum distance; Reaction determines how early the dive starts. Too early may miss the ball." })
 toggle(dsec, "Auto Move To Ball", "autoMove")
 toggle(dsec, "Infinite Stamina", "infStamina")
 dsec:Label({ name = "Bump passes the ball when it reaches you, Dive throws you at balls you can't walk to, Move runs you to where the ball will drop." })
 liveLabel(dsec, function() return "Bumps: " .. S.bumps .. "  |  Dives: " .. S.dives end)
+dsec:Button({ name = "Copy Instant Dive Debug", Callback = function()
+	local log = table.concat(S.serveTrace or {}, "\n")
+	if log == "" then say("No instant dive observations yet.") return end
+	local ok = pcall(function() setclipboard(log) end)
+	if ok then say("Instant Dive debug copied.") else warn(log) end
+end })
 
 local styleTab = win:Tab({ name = "Style", icon = "lucide:zap" })
 local th = styleTab:Section({ name = "Thunder", side = "left" })
