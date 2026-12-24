@@ -1,4 +1,4 @@
-local VERSION = "1.6.21"
+local VERSION = "1.6.22"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -30,7 +30,7 @@ if not loaded then
 	return
 end
 
-local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, smoothAimTurn = true, smoothTurnSpeed = 300, aimStyle = "Open Spot", approachSpikeMode = "Off", azureOpenOnly = false, autoReload = true, infStamina = false, snipeTech = false }
+local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, adaptiveDefenseAim = false, smoothAimTurn = true, smoothTurnSpeed = 300, aimStyle = "Open Spot", approachSpikeMode = "Off", azureOpenOnly = false, autoReload = true, infStamina = false, snipeTech = false }
 pcall(function() for k, v in pairs(Http:JSONDecode(readfile(CFG_FILE))) do if cfg[k] ~= nil then cfg[k] = v end end end)
 local function saveCfg() pcall(function() writefile(CFG_FILE, Http:JSONEncode(cfg)) end) end
 
@@ -155,6 +155,7 @@ local function enemies(o, side, depth, hw)
 				if d.X * side > -1.5 and math.abs(d.X) < depth + 12 and math.abs(d.Z) < hw + 12 and math.abs(d.Y) < 40 then
 					table.insert(list, {
 						x = d.X * side, z = d.Z, nowX = pos.X * side, nowZ = pos.Z,
+						vx = v.X * side, vz = v.Z,
 						y = pos.Y, air = pos.Y > 5,
 					})
 				end
@@ -196,6 +197,16 @@ local function computeSpot()
 	if serving then minX = 16 end
 	local classic = serving or cfg.aimStyle == "Corners & Lines"
 	local high = not serving and meters >= 3.6
+	-- Adaptive Defense Aim uses every identified defender (normally two).
+	-- If none are visible, fall back to the proven edge-priority scoring.
+	local adaptive = cfg.edgePriority and cfg.adaptiveDefenseAim and not serving and #foes > 0
+	local meanDefenderDepth = 0
+	if adaptive then
+		for i = 1, #foes do
+			meanDefenderDepth += math.clamp(foes[i].x / math.max(ex, 1), 0, 1)
+		end
+		meanDefenderDepth /= #foes
+	end
 	if S.scanCost > 0.003 then S.coarse = true end
 	local step = S.coarse and 2 or 1
 	local n, bestI, bestScore = 0, nil, nil
@@ -207,11 +218,22 @@ local function computeSpot()
 		while z <= sz + 0.001 do
 			local flight = math.sqrt((x - mx) ^ 2 + (z - mz) ^ 2 + cy * cy) / speed
 			local reach, gap, blocked, blockMargin = 99, 60, false, 99
+			local adaptiveReach, adaptiveGap = 99, 60
 			for i = 1, #foes do
 				local e = foes[i]
 				local d = math.sqrt((e.x - x) ^ 2 + (e.z - z) ^ 2)
 				if d < gap then gap = d end
 				local t = REACT + math.max(0, d - 4.5) / RUN
+				if adaptive then
+					-- Predict defender recovery by the ball's arrival time, not
+					-- just their position when the spike was started.
+					local lead = math.clamp(flight - REACT, 0, 0.65)
+					local fx = math.clamp(e.x + (e.vx or 0) * lead, 0, ex)
+					local fz = math.clamp(e.z + (e.vz or 0) * lead, -sz, sz)
+					local futureDist = math.sqrt((fx - x) ^ 2 + (fz - z) ^ 2)
+					adaptiveGap = math.min(adaptiveGap, futureDist)
+					adaptiveReach = math.min(adaptiveReach, REACT + math.max(0, futureDist - 4.5) / RUN)
+				end
 				if not azureOpenOnly and cfg.edgePriority and not serving and (e.x > -1.5 and e.x < 7 or e.nowX > -1.5 and e.nowX < 7) then
 					-- Intercept the shot's corridor where it crosses a net-side blocker.
 					-- Check both current and short-term predicted positions.
@@ -268,12 +290,28 @@ local function computeSpot()
 				local sideAffinity = math.clamp(1 - sideDist / 3, 0, 1)
 				local endAffinity = math.max(math.clamp(1 - frontDist / 3, 0, 1), math.clamp(1 - backDist / 3, 0, 1))
 				local cornerAffinity = sideAffinity * endAffinity
-				local defenseMargin = reach - flight
-				local open = not blocked and gap >= 5.5 and defenseMargin >= 0.05
-				local tier = open and (boundaryDist <= 2.5 and 3 or 2) or (not blocked and 1 or 0)
-				score = tier * 1000 + math.clamp(defenseMargin, -0.5, 0.6) * 12
-				score += math.min(gap, 18) * 0.15 + edgeAffinity * 5 + cornerAffinity * 1.5 - flight * 1.5
-				-- A shot through the blocker loses against ANY clear shot.
+				if adaptive then
+					-- A landing spot is open only when BOTH defenders are unlikely
+					-- to reach it before the ball lands. No fixed back-corner tier.
+					local margin = adaptiveReach - flight
+					local open = adaptiveGap >= 5.5 and margin >= 0.06
+					score = (open and 2000 or 1000)
+						+ math.clamp(margin, -1, 1.2) * 120
+						+ math.min(adaptiveGap, 28) * 1.2
+					-- Deep defenders favor a short ball; net defenders favor
+					-- deep shots. Split defenders are resolved by recovery time.
+					local depthBias = (meanDefenderDepth - 0.5) * 2
+					score += depthBias * (1 - 2 * depthPart) * 30
+					score += edgeAffinity * 3 + cornerAffinity - flight * 1.5
+				else
+					-- Legacy behavior remains byte-for-byte equivalent when OFF.
+					local defenseMargin = reach - flight
+					local open = not blocked and gap >= 5.5 and defenseMargin >= 0.05
+					local tier = open and (boundaryDist <= 2.5 and 3 or 2) or (not blocked and 1 or 0)
+					score = tier * 1000 + math.clamp(defenseMargin, -0.5, 0.6) * 12
+					score += math.min(gap, 18) * 0.15 + edgeAffinity * 5 + cornerAffinity * 1.5 - flight * 1.5
+				end
+				-- Keep existing blocker rejection as the first priority.
 				if blocked then score = -500 + math.clamp(blockMargin, -10, 0) * 30 - flight end
 				if not clears then score = -1e8 end
 			elseif classic then
@@ -1030,7 +1068,7 @@ local function setCfg(key)
 	return function(v)
 		if cfg[key] ~= v then
 			cfg[key] = v
-			if key == "azureOpenOnly" or key == "edgePriority" then
+			if key == "azureOpenOnly" or key == "edgePriority" or key == "adaptiveDefenseAim" then
 				S.pickSpot, S.pickJump, S.scanT = nil, nil, 0
 			end
 			saveCfg()
@@ -1099,7 +1137,8 @@ local atk = win:Tab({ name = "Attack", icon = "lucide:crosshair" })
 local sa = atk:Section({ name = "Silent Aim", side = "left" })
 toggle(sa, "Silent Aim", "silentAim")
 toggle(sa, "Prioritize Edges & Corners", "edgePriority")
-sa:Label({ name = "Checks near-net blockers along the shot path before selecting an open corner, sideline, near-net area or back line. Can switch to the opposite side when a lane is blocked. Overrides Aim Style." })
+toggle(sa, "Adaptive Defense Aim", "adaptiveDefenseAim")
+sa:Label({ name = "Prioritize Edges & Corners preserves net-block avoidance. Adaptive Defense Aim (optional) compares both defenders' current movement and estimated recovery times: deep defenders invite short shots, net defenders invite deep shots, and split defenders leave open sidelines. Turn OFF for the original edge/corner aim." })
 toggle(sa, "Aim Serves Too", "aimServe")
 sa:Dropdown({ name = "Aim Style", items = { "Open Spot", "Corners & Lines" }, default = cfg.aimStyle, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
