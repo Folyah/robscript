@@ -1,4 +1,4 @@
-local VERSION = "1.6.29"
+local VERSION = "1.6.30"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -1134,34 +1134,33 @@ conn(RunService.Heartbeat:Connect(function()
 	if not IC.Enabled or IC.Serving then return end
 	local M = IC.Match
 	local ok, bi = pcall(IC.BallInfo)
-	if not M or not M.origin or not ok or type(bi) ~= "table" or not bi.live or not bi.traj then return end
-	if bi.toPlay ~= M.myTeam or IC.GetMode() ~= "ground" then return end
+	if not M or not M.origin or not ok or type(bi) ~= "table" then return end
 
 	if S.instantDive then
-		-- React on the first client frame containing a NEW opposing hit.
-		-- No arrival-time check, range threshold, cooldown or deferred task.wait.
+		-- GLOBAL trigger: detect an opponent's NEW ball trajectory, even if
+		-- toPlay still points to them, the ball is far away, or our mode is
+		-- not "ground". No range, position, travel-time or reception gate.
 		local enemyHit = bi.team ~= nil and bi.team ~= M.myTeam
 		if not enemyHit and bi.lastHitter then
 			local enemyTeam = M.teams and M.teams[M.myTeam == 1 and 2 or 1]
 			for _, member in ipairs(enemyTeam and enemyTeam.members or {}) do
-				if member.char == bi.lastHitter then enemyHit = true break end
-			end
+				if member.char == bi.lastHitter then enemyHit = true break end end
 		end
-		if not enemyHit or type(bi.traj.T) ~= "number" then return end
-		local stamp = bi.traj.T
-		if S.instantShotMatch == M and S.instantShotT and math.abs(stamp - S.instantShotT) < 0.25 then return end
-		S.instantShotMatch, S.instantShotT = M, stamp
+		local traj = bi.traj
+		if not enemyHit or type(traj) ~= "table" or type(traj.T) ~= "number" then return end
+		local stamp = traj.T
+		-- One dive per opposing hit, never one per heartbeat. A different
+		-- hitter or trajectory timestamp marks the next touch.
+		if S.instantShotMatch == M and S.instantShotT == stamp
+			and S.instantShotHitter == bi.lastHitter then return end
+		S.instantShotMatch, S.instantShotT, S.instantShotHitter = M, stamp, bi.lastHitter
 
-		-- Aim toward the predicted incoming point when available. A missing
-		-- prediction does not delay the instant dive.
-		local landing = incoming(M, bi, M.origin)
-		if typeof(landing) ~= "Vector3" then
-			local projectedOK, projected = pcall(BallMath.PosAt, bi.traj, workspace:GetServerTimeNow() + 0.25)
-			if projectedOK and typeof(projected) == "Vector3" then landing = projected end
-		end
 		moveGoal = nil
-		if typeof(landing) == "Vector3" then
-			local dir = Vector3.new(landing.X - root.Position.X, 0, landing.Z - root.Position.Z)
+		-- Point the dive toward the imminent ball location in one sample.
+		-- This is ONLY a direction hint and never delays the trigger.
+		local projectedOK, projected = pcall(BallMath.PosAt, traj, workspace:GetServerTimeNow() + 0.25)
+		if projectedOK and typeof(projected) == "Vector3" then
+			local dir = Vector3.new(projected.X - root.Position.X, 0, projected.Z - root.Position.Z)
 			if dir.Magnitude > 0.01 then root.CFrame = CFrame.lookAt(root.Position, root.Position + dir.Unit) end
 		end
 		lastDive = os.clock()
@@ -1171,6 +1170,7 @@ conn(RunService.Heartbeat:Connect(function()
 	end
 
 	-- Z OFF: preserve the original timed Auto Dive / Auto Bump behavior.
+	if not bi.live or not bi.traj or bi.toPlay ~= M.myTeam or IC.GetMode() ~= "ground" then return end
 	if busy or not (cfg.autoBump or cfg.autoDive or cfg.autoMove) then return end
 	local land, left = incoming(M, bi, M.origin)
 	if not land then return end
@@ -1365,7 +1365,7 @@ toggle(dsec, "Auto Bump", "autoBump")
 toggle(dsec, "Auto Dive", "autoDive")
 dsec:Slider({ name = "Dive Reach (studs)", min = 0, max = 100, default = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100), decimals = 0, Callback = setCfg("diveReach") })
 dsec:Slider({ name = "Dive Reaction (seconds)", min = 0.2, max = 1.2, default = math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2), decimals = 2, Callback = setCfg("diveLead") })
-dsec:Label({ name = "Instant Dive: Z (or the left-screen button) toggles immediate reactions to NEW opponent hits, without waiting for the ball to enter reach. OFF keeps normal timed dives." })
+dsec:Label({ name = "Instant Dive (Z): GLOBAL reaction on a new opponent ball hit, regardless of ball distance, reception assignment, or current mode. It may attempt to dive on hits still on the opponent side; the game can reject dives outside valid states. Z OFF restores normal timed dives." })
 dsec:Label({ name = "Reach sets the maximum distance; Reaction determines how early the dive starts. Too early may miss the ball." })
 toggle(dsec, "Auto Move To Ball", "autoMove")
 toggle(dsec, "Infinite Stamina", "infStamina")
