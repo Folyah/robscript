@@ -1027,7 +1027,15 @@ if not alive() then pcall(function() Library:Unload() end) return end
 S.lib = Library
 
 local function setCfg(key)
-	return function(v) if cfg[key] ~= v then cfg[key] = v saveCfg() end end
+	return function(v)
+		if cfg[key] ~= v then
+			cfg[key] = v
+			if key == "azureOpenOnly" or key == "edgePriority" then
+				S.pickSpot, S.pickJump, S.scanT = nil, nil, 0
+			end
+			saveCfg()
+		end
+	end
 end
 local function toggle(sec, name, key)
 	return sec:Toggle({ name = name, default = cfg[key], Callback = setCfg(key) })
@@ -1114,7 +1122,11 @@ toggle(st, "Auto Approach + Jump", "autoApproach")
 st:Dropdown({ name = "Approach Jump Spike", items = { "Off", "Azure Spike", "Fake Spike" }, default = cfg.approachSpikeMode, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
 	if v == "Off" or v == "Azure Spike" or v == "Fake Spike" then
-		if cfg.approachSpikeMode ~= v then cfg.approachSpikeMode = v saveCfg() end
+		if cfg.approachSpikeMode ~= v then
+			cfg.approachSpikeMode = v
+			S.pickSpot, S.pickJump, S.scanT = nil, nil, 0
+			saveCfg()
+		end
 	end
 end })
 st:Label({ name = "Off: original Auto Approach. Azure Spike: hold M1 on both automatic and manual jumps (Azure trait) and use original charge/release timing. Fake Spike: tap M1 when Auto Approach jumps. Choose only one." })
