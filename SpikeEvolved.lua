@@ -1,4 +1,4 @@
-local VERSION = "1.6.23"
+local VERSION = "1.6.24"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -300,11 +300,14 @@ local function computeSpot()
 					score = (open and 2000 or 1000)
 						+ math.clamp(margin, -1, 1.2) * 120
 						+ math.min(adaptiveGap, 28) * 1.2
-					-- Combine depth AND opposite sideline for each defender:
-					-- e.g. back-left defender -> short-right landing corner.
-					-- The halfway line flips the preferred front/back direction.
-					score += (tacticalDepthBias / #foes) * (1 - 2 * depthPart) * 155
-					score += (tacticalSideBias / #foes) * 130
+					-- Prefer short net-side shots over sideways corners when the
+					-- defenders are beyond midcourt. Before midfield, go deep.
+					-- Side selection still favors the opposite open lane, but
+					-- no longer overrules the front/back read as often.
+					local depthRead = tacticalDepthBias / #foes
+					score += depthRead * (1 - 2 * depthPart) * 205
+					score += math.max(0, depthRead) * (1 - depthPart) ^ 2 * 100
+					score += (tacticalSideBias / #foes) * 55
 					score += edgeAffinity * 3 + cornerAffinity * 5 - flight * 1.5
 				else
 					-- Legacy behavior remains byte-for-byte equivalent when OFF.
@@ -1141,7 +1144,7 @@ local sa = atk:Section({ name = "Silent Aim", side = "left" })
 toggle(sa, "Silent Aim", "silentAim")
 toggle(sa, "Prioritize Edges & Corners", "edgePriority")
 toggle(sa, "Adaptive Defense Aim", "adaptiveDefenseAim")
-sa:Label({ name = "Adaptive Defense Aim (optional): evaluates BOTH defenders across depth and sideline together. Defender beyond midfield favors the opposite SHORT corner near the net; defender closer to net favors the opposite DEEP corner. Still predicts recovery and avoids blockers. Turn OFF for original aim." })
+sa:Label({ name = "Adaptive Defense Aim (optional): prioritizes open SHORT shots near the net over wide corners when defenders are past midfield; if they move toward the net, targets the back instead. Still considers both defenders, the safer sideline, recovery time and blockers. OFF restores original aim." })
 toggle(sa, "Aim Serves Too", "aimServe")
 sa:Dropdown({ name = "Aim Style", items = { "Open Spot", "Corners & Lines" }, default = cfg.aimStyle, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
