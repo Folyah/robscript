@@ -1,4 +1,4 @@
-local VERSION = "1.6.35"
+local VERSION = "1.6.36"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -867,7 +867,8 @@ local function stepSpecialJump(mode, char)
     if cfg.approachSpikeMode ~= jump.action or os.clock() > jump.deadline
         or reaching or azHold then return false end
     if jump.action == "Fake Spike" then
-        jumpActionMode, swung = "Fake Spike", true
+        -- The fake is latched by specialJump.seenAir; reserve swung for real spike contact.
+        jumpActionMode = "Fake Spike"
         fakeTapPending = true
         local pressed, err = pcall(origDown)
         if not pressed then
@@ -938,7 +939,6 @@ conn(RunService.Heartbeat:Connect(function()
 		if azHold then azHold = nil pcall(IC.PrimaryUp) end
 		return
 	end
-	if jumpActionMode == "Fake Spike" then swung = true end
 	local azureApproach = jumpActionMode == "Azure Spike" and azHold ~= nil
 	if swung or not IC.Enabled or not (cfg.autoSpike or useReach() or azureApproach) then return end
 	local ok, bi = pcall(IC.BallInfo)
