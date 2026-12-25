@@ -1,4 +1,4 @@
-local VERSION = "1.6.38"
+local VERSION = "1.6.39"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -808,23 +808,49 @@ S.thunderTaps = 0
 local function tossedServeMode(mode)
     return IC.Serving and (mode == "serveAir" or (mode == "serveToss" and IC.Tossed))
 end
-local function queueThunderTap(char, serveFirstIntent)
+local function thunderTrace(stage, reason, char, force)
+    if not spikeTraceActive() then return end
+    local modeOK, mode = pcall(function() return IC.GetMode and IC.GetMode() end)
+    if not modeOK then mode = nil end
+    local modeLabel = (mode == "air" or mode == "ground" or mode == "serveAir" or mode == "serveToss") and mode or "other"
+    local floorOK, material = pcall(function()
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        return hum and hum.FloorMaterial
+    end)
+    local floor = (not floorOK or material == nil) and "missing" or material == Enum.Material.Air and "air" or "ground"
+    spikeTrace("thunder:" .. stage, string.format("%s mode=%s floor=%s serve=%s tossed=%s enabled=%s total=%d",
+        reason, modeLabel, floor, tostring(not not IC.Serving), tostring(not not IC.Tossed),
+        tostring(not not IC.Enabled), S.thunderTaps), force)
+end
+local function queueThunderTap(char, serveFirstIntent, source)
+    thunderTrace("intent", source or "cue", char, true)
     if not alive() or not cfg.autoThunderTap or not IC.Enabled
-        or not char or char ~= LP.Character or S.thunderDispatching then return end
+        or not char or char ~= LP.Character or S.thunderDispatching then
+        thunderTrace("skip", "inactive-or-duplicate", char, true)
+        return
+    end
     local serving = not not IC.Serving
     local serveMatch = IC.Match
     if serving then
         local mode = IC.GetMode and IC.GetMode()
-        if not serveMatch or not tossedServeMode(mode) then return end
+        if not serveMatch or not tossedServeMode(mode) then
+            thunderTrace("skip", "serve-mode-or-match", char, true) return
+        end
         if not serveFirstIntent then
             local hum = char:FindFirstChildOfClass("Humanoid")
-            if mode ~= "serveAir" or not hum or hum.FloorMaterial ~= Enum.Material.Air then return end
+            if mode ~= "serveAir" or not hum or hum.FloorMaterial ~= Enum.Material.Air then
+                thunderTrace("skip", "serve-no-first-jump", char, true) return
+            end
         end
     end
     local ok, mods = pcall(Config.ComputeTraitModifiers, char)
-    if not ok or type(mods) ~= "table" or not mods.hasThunder then return end
+    if not ok or type(mods) ~= "table" or not mods.hasThunder then
+        thunderTrace("skip", "no-thunder-trait", char, true) return
+    end
     local now = os.clock()
-    if now < (S.thunderNextEligible or 0) then return end
+    if now < (S.thunderNextEligible or 0) then
+        thunderTrace("skip", "cooldown", char, true) return
+    end
     S.thunderNextEligible = now + 1.1
     S.tapSeq = (S.tapSeq or 0) + 1
     local seq = S.tapSeq
@@ -834,19 +860,27 @@ local function queueThunderTap(char, serveFirstIntent)
     if mods.hasJumpControl and S.thunderAutoFirstReleaseAt then
         delay = math.max(delay, S.thunderAutoFirstReleaseAt - now + 0.06)
     end
+    thunderTrace("scheduled", string.format("delay=%.3f", delay), char, true)
     task.delay(delay, function()
         if not alive() or not cfg.autoThunderTap or S.tapSeq ~= seq
-            or LP.Character ~= char or not IC.Enabled or (not not IC.Serving) ~= serving then return end
+            or LP.Character ~= char or not IC.Enabled or (not not IC.Serving) ~= serving then
+            thunderTrace("cancel", "state-or-serve-changed", char, true) return
+        end
         if serving then
             local hum = char:FindFirstChildOfClass("Humanoid")
             if IC.Match ~= serveMatch or not IC.GetMode or IC.GetMode() ~= "serveAir"
-                or not hum or hum.FloorMaterial ~= Enum.Material.Air then return end
+                or not hum or hum.FloorMaterial ~= Enum.Material.Air then
+                thunderTrace("cancel", "not-same-airborne-serve", char, true) return
+            end
         end
+        thunderTrace("dispatch", "second-down", char, true)
         S.thunderDispatching = true
         local tapped, err = pcall(IC.JumpDown)
+        spikeTraceResult("thunder:down", tapped, err)
         if tapped then
             task.wait()
-            pcall(IC.JumpUp)
+            local released, result = pcall(IC.JumpUp)
+            spikeTraceResult("thunder:up", released, result)
             S.thunderTaps += 1
         else
             warn("[Eze Hub] Thunder second tap: " .. tostring(err))
@@ -855,7 +889,7 @@ local function queueThunderTap(char, serveFirstIntent)
     end)
 end
 
-local origJumpDown = IC.JumpDown
+local origJumpDown, origJumpUp = IC.JumpDown, IC.JumpUp
 
 local function specialHumanoid(char)
     return char and char:FindFirstChildOfClass("Humanoid")
@@ -969,6 +1003,7 @@ end
 IC.JumpDown = function(...)
     local char = LP.Character
     local servingFirstJump = specialGrounded(char) and IC.Serving and IC.Tossed
+    if not S.thunderDispatching then thunderTrace("first-down", servingFirstJump and "serve-intent" or "public", char, true) end
     if specialGrounded(char) then pcall(armSpecialJump, char, true, true) end
     local results = table.pack(origJumpDown(...))
     -- Without a twoTap animation, Jump Control uses the first jump input.
@@ -977,11 +1012,15 @@ IC.JumpDown = function(...)
         if char then
             local ok, mods = pcall(Config.ComputeTraitModifiers, char)
             if ok and type(mods) == "table" and mods.hasThunder and (mods.hasJumpControl or servingFirstJump) then
-                queueThunderTap(char, servingFirstJump)
+                queueThunderTap(char, servingFirstJump, "public")
             end
         end
     end
     return table.unpack(results, 1, results.n)
+end
+IC.JumpUp = function(...)
+    if not S.thunderDispatching then thunderTrace("first-up", "public", LP.Character, true) end
+    return origJumpUp(...)
 end
 
 -- Fallback for games which dispatch the jump through an internal InputCtl
@@ -994,14 +1033,16 @@ local function watchSpecialManualJump(char)
             local fromGround = oldState == Enum.HumanoidStateType.Running
                 or oldState == Enum.HumanoidStateType.RunningNoPhysics
                 or oldState == Enum.HumanoidStateType.Landed
+            local sampledGround = specialGroundChar == char and specialGroundMatch == IC.Match
+            thunderTrace("native-jump", (fromGround or sampledGround) and "ground-observed" or "no-ground-observed", char, true)
             pcall(armSpecialJump, char, false, fromGround)
             -- Fallback for native manual jump calls bypassing IC.JumpDown.
             if cfg.autoThunderTap then
                 local ok, mods = pcall(Config.ComputeTraitModifiers, char)
-                local serveFirstIntent = fromGround and tossedServeMode(IC.GetMode and IC.GetMode())
+                local serveFirstIntent = (fromGround or sampledGround) and tossedServeMode(IC.GetMode and IC.GetMode())
                 if ok and type(mods) == "table" and mods.hasThunder
                     and (mods.hasJumpControl or serveFirstIntent) then
-                    queueThunderTap(char, serveFirstIntent)
+                    queueThunderTap(char, serveFirstIntent, "native")
                 end
             end
         end
@@ -1120,7 +1161,7 @@ end))
 local function hookChar(char)
     conn(char:GetAttributeChangedSignal("ApproachAnim"):Connect(function()
         if cfg.autoThunderTap and char:GetAttribute("ApproachAnim") == "twoTap" then
-            queueThunderTap(char)
+            queueThunderTap(char, false, "cue")
         end
     end))
 end
@@ -1848,7 +1889,7 @@ st:Button({ name = "Start Auto Spike Debug (20s)", Callback = function()
     S.spikeTraceUntil = S.spikeTraceStart + 20
     local selection = cfg.approachSpikeMode == "Fake Spike" and "Fake Spike" or cfg.approachSpikeMode == "Azure Spike" and "Azure Spike" or "Off"
     spikeTrace("start", "mode=" .. selection .. " auto=" .. tostring(not not cfg.autoSpike)
-        .. " aim-hook=" .. tostring(not not canAim), true)
+        .. " aim-hook=" .. tostring(not not canAim) .. " thunder=" .. tostring(not not cfg.autoThunderTap), true)
     say("Auto Spike debug started. Reproduce once, then copy.")
 end })
 st:Button({ name = "Copy Auto Spike Debug", Callback = function()
@@ -1920,7 +1961,7 @@ function S.Unload()
 	releaseFakeTap()
 	specialJump, jumpActionMode = nil, nil
 	if azHold then azHold = nil pcall(origUp) end
-	IC.PrimaryDown, IC.PrimaryUp, IC.JumpDown = origDown, origUp, origJumpDown
+	IC.PrimaryDown, IC.PrimaryUp, IC.JumpDown, IC.JumpUp = origDown, origUp, origJumpDown, origJumpUp
 	Config.StepAirFacingXZ = origStep
 	cfg.instantTurn = false
 	pcall(applyTurn)
