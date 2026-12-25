@@ -1,4 +1,4 @@
-local VERSION = "1.6.34"
+local VERSION = "1.6.35"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -665,8 +665,10 @@ conn(RunService.Heartbeat:Connect(function(dt)
 end))
 
 local swung, peak, azHold = false, 0, nil
--- Only the Auto Approach jump may arm these special one-jump actions.
-local approachActionAt, approachActionMode = nil, nil
+-- Special actions belong to one actual non-serving jump, whether manual or automatic.
+local jumpActionMode, specialJump = nil, nil
+local specialGroundChar, specialGroundMatch = nil, nil
+local fakeTapPending = false
 local function swing()
 	swung = true
 	S.autoSwings += 1
@@ -787,34 +789,109 @@ local function queueThunderTap(char)
 end
 
 local origJumpDown = IC.JumpDown
-local lastAzureJump = 0
-local function startAzureWithJump()
-    if not alive() or cfg.approachSpikeMode ~= "Azure Spike" or not IC.Enabled or IC.Serving then return end
-    if azHold or reaching then return end
-    local t = os.clock()
-    if t - lastAzureJump < 0.25 then return end
-    local char = LP.Character
-    if not char then return end
-    -- Manual jumps arm Azure M1 even before a teammate sets the ball.
-    -- No ball-owner gate: the user asked for any manual jump in this mode.
-    if not IC.Match then return end
+
+local function specialHumanoid(char)
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+local function specialGrounded(char)
+    local hum = specialHumanoid(char)
+    return IC.GetMode and IC.GetMode() == "ground" and hum
+        and hum.FloorMaterial ~= Enum.Material.Air
+end
+-- Complete exactly one fake-shot pulse; no spawned release can survive a reset.
+local function releaseFakeTap()
+    if not fakeTapPending then return end
+    fakeTapPending = false
+    pcall(origUp)
+end
+local function clearSpecialJump()
+    releaseFakeTap()
+    specialJump = nil
+    if jumpActionMode == "Azure Spike" and azHold then
+        azHold = nil
+        pcall(origUp)
+    end
+    jumpActionMode = nil
+end
+local function armSpecialJump(char, confirmedGround, wasGrounded)
+    if not alive() or not IC.Enabled or IC.Serving or not IC.Match
+        or not char or char ~= LP.Character or reaching then return end
     local mode = IC.GetMode and IC.GetMode()
     if mode ~= "ground" and mode ~= "air" then return end
-    local mods = Config.ComputeTraitModifiers(char) or {}
-    if not mods.hasAngelicGrace then return end
-    lastAzureJump = t
+    local sampledGround = specialGroundChar == char and specialGroundMatch == IC.Match
+    if not (confirmedGround or wasGrounded or sampledGround) then return end
+    if specialJump then
+        if specialJump.char ~= char or specialJump.match ~= IC.Match
+            or confirmedGround and specialJump.seenAir then
+            clearSpecialJump()
+        else
+            return
+        end
+    end
+    local action = cfg.approachSpikeMode
+    if action ~= "Fake Spike" and action ~= "Azure Spike" then return end
+    if action == "Azure Spike" then
+        local ok, mods = pcall(Config.ComputeTraitModifiers, char)
+        if not ok or type(mods) ~= "table" or not mods.hasAngelicGrace then return end
+    end
+    swung, peak = false, 0
+    specialJump = { char = char, match = IC.Match, action = action,
+        deadline = os.clock() + 2, seenAir = false }
+end
+-- Run before normal auto spike/reach logic. A controller may report "air"
+-- before the character leaves the floor; defer its M1 until both agree.
+local function stepSpecialJump(mode, char)
+    releaseFakeTap()
+    local hum = specialHumanoid(char)
+    local grounded = mode == "ground" and hum and hum.FloorMaterial ~= Enum.Material.Air
+    local airborne = mode == "air" and hum and hum.FloorMaterial == Enum.Material.Air
+    specialGroundChar, specialGroundMatch = grounded and char or nil, grounded and IC.Match or nil
+    local jump = specialJump
+    if not jump then return false end
+    if not alive() or not IC.Enabled or IC.Serving or not IC.Match
+        or jump.char ~= char or jump.match ~= IC.Match or not hum
+        or (mode ~= "ground" and mode ~= "air") then
+        clearSpecialJump()
+        return false
+    end
+    if jump.seenAir then
+        if grounded then clearSpecialJump() end
+        -- Do not reset the special action on a transient mode mismatch in flight.
+        return mode == "ground" and not grounded
+    end
+    if not airborne then
+        if grounded and os.clock() > jump.deadline then clearSpecialJump() end
+        return mode == "air"
+    end
+    jump.seenAir = true
+    if cfg.approachSpikeMode ~= jump.action or os.clock() > jump.deadline
+        or reaching or azHold then return false end
+    if jump.action == "Fake Spike" then
+        jumpActionMode, swung = "Fake Spike", true
+        fakeTapPending = true
+        local pressed, err = pcall(origDown)
+        if not pressed then
+            releaseFakeTap()
+            warn("[Eze Hub] Fake Spike tap failed: " .. tostring(err))
+        end
+        return true
+    end
+    local ok, mods = pcall(Config.ComputeTraitModifiers, char)
+    if not ok or type(mods) ~= "table" or not mods.hasAngelicGrace then return false end
     local pressed, err = pcall(origDown)
     if pressed then
         azHold = os.clock()
-        approachActionAt, approachActionMode = azHold, "Azure Spike"
+        jumpActionMode = "Azure Spike"
     else
         warn("[Eze Hub] Azure Spike jump charge failed: " .. tostring(err))
     end
+    return true
 end
 
 IC.JumpDown = function(...)
+    local char = LP.Character
+    if specialGrounded(char) then pcall(armSpecialJump, char, true, true) end
     local results = table.pack(origJumpDown(...))
-    pcall(startAzureWithJump)
     -- Without a twoTap animation, Jump Control uses the first jump input.
     if cfg.autoThunderTap and not S.thunderDispatching then
         local char = LP.Character
@@ -830,12 +907,15 @@ end
 
 -- Fallback for games which dispatch the jump through an internal InputCtl
 -- function rather than through the public IC.JumpDown member.
-local function watchAzureManualJump(char)
+local function watchSpecialManualJump(char)
     local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
     if not hum or not alive() then return end
-    conn(hum.StateChanged:Connect(function(_, state)
+    conn(hum.StateChanged:Connect(function(oldState, state)
         if state == Enum.HumanoidStateType.Jumping then
-            pcall(startAzureWithJump)
+            local fromGround = oldState == Enum.HumanoidStateType.Running
+                or oldState == Enum.HumanoidStateType.RunningNoPhysics
+                or oldState == Enum.HumanoidStateType.Landed
+            pcall(armSpecialJump, char, false, fromGround)
             -- Fallback for native manual jump calls bypassing IC.JumpDown.
             if cfg.autoThunderTap then
                 local ok, mods = pcall(Config.ComputeTraitModifiers, char)
@@ -846,23 +926,20 @@ local function watchAzureManualJump(char)
         end
     end))
 end
-if LP.Character then task.spawn(watchAzureManualJump, LP.Character) end
-conn(LP.CharacterAdded:Connect(watchAzureManualJump))
+if LP.Character then task.spawn(watchSpecialManualJump, LP.Character) end
+conn(LP.CharacterAdded:Connect(watchSpecialManualJump))
 
 conn(RunService.Heartbeat:Connect(function()
 	local mode = IC.GetMode and IC.GetMode()
+	if stepSpecialJump(mode, LP.Character) then return end
 	if mode ~= "air" and mode ~= "serveAir" and mode ~= "serveToss" then
-		-- The jump and attack are started in the same Lua frame. Give the
-		-- game a brief opportunity to switch from ground to airborne mode.
-		if approachActionAt and os.clock() - approachActionAt < 0.35 then return end
-		approachActionAt, approachActionMode = nil, nil
+		jumpActionMode = nil
 		swung, peak = false, 0
 		if azHold then azHold = nil pcall(IC.PrimaryUp) end
 		return
 	end
-	approachActionAt = nil
-	if approachActionMode == "Fake Spike" then swung = true end
-	local azureApproach = approachActionMode == "Azure Spike" and azHold ~= nil
+	if jumpActionMode == "Fake Spike" then swung = true end
+	local azureApproach = jumpActionMode == "Azure Spike" and azHold ~= nil
 	if swung or not IC.Enabled or not (cfg.autoSpike or useReach() or azureApproach) then return end
 	local ok, bi = pcall(IC.BallInfo)
 	if not ok or type(bi) ~= "table" then return end
@@ -1122,21 +1199,6 @@ conn(RunService.Heartbeat:Connect(function()
 			local holdTime = mods.hasJumpControl and math.clamp(tonumber(cfg.jumpControlHold) or 0.35, 0.10, 1.20) or nil
 			if holdTime then S.thunderAutoFirstReleaseAt = os.clock() + holdTime end
 			IC.JumpDown()
-			local approachMode = cfg.approachSpikeMode
-			if approachMode == "Fake Spike" then
-				-- Press immediately and release one frame later.
-				local started, err = pcall(origDown)
-				if started then
-					approachActionAt, approachActionMode = os.clock(), "Fake Spike"
-					swung = true
-					task.spawn(function()
-						RunService.Heartbeat:Wait()
-						pcall(origUp)
-					end)
-				else
-					warn("[Eze Hub] Fake Spike start failed: " .. tostring(err))
-				end
-			end
 			if holdTime then
 				task.wait(holdTime)
 			else
@@ -1662,7 +1724,7 @@ toggle(st, "Auto Spike Timing", "autoSpike")
 st:Slider({ name = "Min Contact Quality", min = 0.2, max = 1, default = cfg.minCloseness, decimals = 2, Callback = setCfg("minCloseness") })
 st:Label({ name = "Jump as usual. For jump serves, toss and jump manually; Auto Spike waits for airborne contact." })
 toggle(st, "Auto Approach + Jump", "autoApproach")
-st:Dropdown({ name = "Approach Jump Spike", items = { "Off", "Azure Spike", "Fake Spike" }, default = cfg.approachSpikeMode, Callback = function(v)
+st:Dropdown({ name = "Jump Spike Mode", items = { "Off", "Azure Spike", "Fake Spike" }, default = cfg.approachSpikeMode, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
 	if v == "Off" or v == "Azure Spike" or v == "Fake Spike" then
 		if cfg.approachSpikeMode ~= v then
@@ -1672,7 +1734,7 @@ st:Dropdown({ name = "Approach Jump Spike", items = { "Off", "Azure Spike", "Fak
 		end
 	end
 end })
-st:Label({ name = "Off: original Auto Approach. Azure Spike: hold M1 on both automatic and manual jumps (Azure trait) and use original charge/release timing. Fake Spike: tap M1 when Auto Approach jumps. Choose only one." })
+st:Label({ name = "Works with manual or automatic jumps, even with Auto Approach off. Azure Spike: hold M1 in the air (Azure trait), using original release timing. Fake Spike: one M1 tap after takeoff. Off: normal jump behavior." })
 st:Dropdown({ name = "Hold Set To Pause Approach", items = { "Q", "E", "F", "R", "MouseButton2" }, default = cfg.setHoldKey, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
 	if v and cfg.setHoldKey ~= v then cfg.setHoldKey = v saveCfg() end
@@ -1721,7 +1783,7 @@ sn:Label({ name = "Snipe trait only: jump far from the net and the hub snaps you
 local az = styleTab:Section({ name = "Azure / Movement", side = "right" })
 toggle(az, "Azure Charge + Release", "azureHold")
 toggle(az, "Azure Open Spot Only", "azureOpenOnly")
-az:Label({ name = "With Approach Jump Spike = Azure Spike, Open Spot Only aims where defenders are absent without checking the spike path against net-side blockers. OFF keeps the original blocker avoidance. Azure Spike also holds M1 from manual jumps." })
+az:Label({ name = "With Jump Spike Mode = Azure Spike, Open Spot Only aims where defenders are absent without checking the spike path against net-side blockers. OFF keeps the original blocker avoidance. Azure Spike also holds M1 from manual jumps." })
 az:Label({ name = "With Auto Spike Timing on: starts charging as you take off and releases in the Dragon zone at the best contact, before the hover runs out." })
 az:Slider({ name = "Jump Boost", min = 1, max = 1.5, default = cfg.jumpBoost, decimals = 2, Callback = setCfg("jumpBoost") })
 liveLabel(az, function()
@@ -1746,6 +1808,8 @@ function S.Unload()
 	if G.EzeVBBox and G.EzeVBBox.rewrite == rewrite then G.EzeVBBox.rewrite = nil end
 	for _, c in ipairs(S.conns) do pcall(function() c:Disconnect() end) end
 	pcall(function() RunService:UnbindFromRenderStep("EzeVBMove") end)
+	releaseFakeTap()
+	specialJump, jumpActionMode = nil, nil
 	if azHold then azHold = nil pcall(origUp) end
 	IC.PrimaryDown, IC.PrimaryUp, IC.JumpDown = origDown, origUp, origJumpDown
 	Config.StepAirFacingXZ = origStep
