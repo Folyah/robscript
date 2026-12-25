@@ -1,4 +1,4 @@
-local VERSION = "1.6.37"
+local VERSION = "1.6.38"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -805,9 +805,22 @@ end
 -- of whether it came from Auto Approach or the player's jump key.
 -- Thunder timing also supports Jump Control, which can omit the twoTap cue.
 S.thunderTaps = 0
-local function queueThunderTap(char)
-    if not alive() or not cfg.autoThunderTap or not IC.Enabled or IC.Serving
+local function tossedServeMode(mode)
+    return IC.Serving and (mode == "serveAir" or (mode == "serveToss" and IC.Tossed))
+end
+local function queueThunderTap(char, serveFirstIntent)
+    if not alive() or not cfg.autoThunderTap or not IC.Enabled
         or not char or char ~= LP.Character or S.thunderDispatching then return end
+    local serving = not not IC.Serving
+    local serveMatch = IC.Match
+    if serving then
+        local mode = IC.GetMode and IC.GetMode()
+        if not serveMatch or not tossedServeMode(mode) then return end
+        if not serveFirstIntent then
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if mode ~= "serveAir" or not hum or hum.FloorMaterial ~= Enum.Material.Air then return end
+        end
+    end
     local ok, mods = pcall(Config.ComputeTraitModifiers, char)
     if not ok or type(mods) ~= "table" or not mods.hasThunder then return end
     local now = os.clock()
@@ -823,7 +836,12 @@ local function queueThunderTap(char)
     end
     task.delay(delay, function()
         if not alive() or not cfg.autoThunderTap or S.tapSeq ~= seq
-            or LP.Character ~= char or not IC.Enabled or IC.Serving then return end
+            or LP.Character ~= char or not IC.Enabled or (not not IC.Serving) ~= serving then return end
+        if serving then
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if IC.Match ~= serveMatch or not IC.GetMode or IC.GetMode() ~= "serveAir"
+                or not hum or hum.FloorMaterial ~= Enum.Material.Air then return end
+        end
         S.thunderDispatching = true
         local tapped, err = pcall(IC.JumpDown)
         if tapped then
@@ -844,8 +862,9 @@ local function specialHumanoid(char)
 end
 local function specialGrounded(char)
     local hum = specialHumanoid(char)
-    return IC.GetMode and IC.GetMode() == "ground" and hum
-        and hum.FloorMaterial ~= Enum.Material.Air
+    local mode = IC.GetMode and IC.GetMode()
+    return (not IC.Serving and mode == "ground" or tossedServeMode(mode) and mode == "serveToss")
+        and hum and hum.FloorMaterial ~= Enum.Material.Air
 end
 -- Complete exactly one fake-shot pulse; no spawned release can survive a reset.
 local function releaseFakeTap()
@@ -864,14 +883,17 @@ local function clearSpecialJump()
     jumpActionMode = nil
 end
 local function armSpecialJump(char, confirmedGround, wasGrounded)
-    if not alive() or not IC.Enabled or IC.Serving or not IC.Match
-        or not char or char ~= LP.Character or reaching then return end
+    if not alive() or not IC.Enabled or not IC.Match
+        or not char or char ~= LP.Character or reaching or S.thunderDispatching then return end
     local mode = IC.GetMode and IC.GetMode()
-    if mode ~= "ground" and mode ~= "air" then return end
+    local serving = not not IC.Serving
+    if serving then
+        if cfg.approachSpikeMode ~= "Fake Spike" or not tossedServeMode(mode) then return end
+    elseif mode ~= "ground" and mode ~= "air" then return end
     local sampledGround = specialGroundChar == char and specialGroundMatch == IC.Match
     if not (confirmedGround or wasGrounded or sampledGround) then return end
     if specialJump then
-        if specialJump.char ~= char or specialJump.match ~= IC.Match
+        if specialJump.char ~= char or specialJump.match ~= IC.Match or specialJump.serving ~= serving
             or confirmedGround and specialJump.seenAir then
             clearSpecialJump()
         else
@@ -885,7 +907,7 @@ local function armSpecialJump(char, confirmedGround, wasGrounded)
         if not ok or type(mods) ~= "table" or not mods.hasAngelicGrace then return end
     end
     swung, peak = false, 0
-    specialJump = { char = char, match = IC.Match, action = action,
+    specialJump = { char = char, match = IC.Match, action = action, serving = serving,
         deadline = os.clock() + 2, seenAir = false }
 end
 -- Run before normal auto spike/reach logic. A controller may report "air"
@@ -893,25 +915,28 @@ end
 local function stepSpecialJump(mode, char)
     releaseFakeTap()
     local hum = specialHumanoid(char)
-    local grounded = mode == "ground" and hum and hum.FloorMaterial ~= Enum.Material.Air
-    local airborne = mode == "air" and hum and hum.FloorMaterial == Enum.Material.Air
+    local serving = not not IC.Serving
+    local groundMode = not serving and mode == "ground" or tossedServeMode(mode) and mode == "serveToss"
+    local airMode = not serving and mode == "air" or tossedServeMode(mode) and mode == "serveAir"
+    local grounded = groundMode and hum and hum.FloorMaterial ~= Enum.Material.Air
+    local airborne = airMode and hum and hum.FloorMaterial == Enum.Material.Air
     specialGroundChar, specialGroundMatch = grounded and char or nil, grounded and IC.Match or nil
     local jump = specialJump
     if not jump then return false end
-    if not alive() or not IC.Enabled or IC.Serving or not IC.Match
-        or jump.char ~= char or jump.match ~= IC.Match or not hum
-        or (mode ~= "ground" and mode ~= "air") then
+    if not alive() or not IC.Enabled or not IC.Match
+        or jump.char ~= char or jump.match ~= IC.Match or jump.serving ~= serving or not hum
+        or not (groundMode or airMode) then
         clearSpecialJump()
         return false
     end
     if jump.seenAir then
         if grounded then clearSpecialJump() end
         -- Do not reset the special action on a transient mode mismatch in flight.
-        return mode == "ground" and not grounded
+        return groundMode and not grounded
     end
     if not airborne then
         if grounded and os.clock() > jump.deadline then clearSpecialJump() end
-        return mode == "air"
+        return airMode
     end
     jump.seenAir = true
     if cfg.approachSpikeMode ~= jump.action or os.clock() > jump.deadline
@@ -943,6 +968,7 @@ end
 
 IC.JumpDown = function(...)
     local char = LP.Character
+    local servingFirstJump = specialGrounded(char) and IC.Serving and IC.Tossed
     if specialGrounded(char) then pcall(armSpecialJump, char, true, true) end
     local results = table.pack(origJumpDown(...))
     -- Without a twoTap animation, Jump Control uses the first jump input.
@@ -950,8 +976,8 @@ IC.JumpDown = function(...)
         local char = LP.Character
         if char then
             local ok, mods = pcall(Config.ComputeTraitModifiers, char)
-            if ok and type(mods) == "table" and mods.hasThunder and mods.hasJumpControl then
-                queueThunderTap(char)
+            if ok and type(mods) == "table" and mods.hasThunder and (mods.hasJumpControl or servingFirstJump) then
+                queueThunderTap(char, servingFirstJump)
             end
         end
     end
@@ -972,8 +998,10 @@ local function watchSpecialManualJump(char)
             -- Fallback for native manual jump calls bypassing IC.JumpDown.
             if cfg.autoThunderTap then
                 local ok, mods = pcall(Config.ComputeTraitModifiers, char)
-                if ok and type(mods) == "table" and mods.hasThunder and mods.hasJumpControl then
-                    queueThunderTap(char)
+                local serveFirstIntent = fromGround and tossedServeMode(IC.GetMode and IC.GetMode())
+                if ok and type(mods) == "table" and mods.hasThunder
+                    and (mods.hasJumpControl or serveFirstIntent) then
+                    queueThunderTap(char, serveFirstIntent)
                 end
             end
         end
