@@ -1,4 +1,4 @@
-local VERSION = "1.6.36"
+local VERSION = "1.6.37"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -669,13 +669,62 @@ local swung, peak, azHold = false, 0, nil
 local jumpActionMode, specialJump = nil, nil
 local specialGroundChar, specialGroundMatch = nil, nil
 local fakeTapPending = false
+-- Opt-in diagnostic: fixed window, bounded memory, no remote upload or player names.
+local function spikeTraceActive()
+    return S.spikeTraceUntil and os.clock() < S.spikeTraceUntil
+end
+local function spikeTrace(stage, detail, force)
+    if not spikeTraceActive() then return end
+    local now = os.clock()
+    local seen = S.spikeTraceSeen
+    local prev = seen[stage]
+    if not force and prev and now - prev < 0.4 then return end
+    seen[stage] = now
+    local log = S.spikeTraceLog
+    log[#log+1] = string.format("%.3fs %s %s", now - S.spikeTraceStart, stage, detail or "")
+    if #log > 100 then table.remove(log, 1) end
+end
+local function spikeTraceResult(stage, ok, result)
+    if not spikeTraceActive() then return end
+    local status = not ok and "error" or result == nil and "nil" or result == false and "false" or result == true and "true" or "returned"
+    spikeTrace(stage, status, true)
+end
+local function spikeGate(reason, mode, bi, M, q, qn, best, leaving)
+    if not spikeTraceActive() then return end
+    local function role(v)
+        if v == nil then return "-" end
+        return M and v == M.myTeam and "own" or "other"
+    end
+    local m = (mode == "air" or mode == "ground" or mode == "serveAir" or mode == "serveToss") and mode or "other"
+    local detail = string.format("mode=%s swing=%s enabled=%s fake=%s auto=%s total=%d",
+        m, tostring(swung), tostring(not not IC.Enabled), tostring(fakeTapPending),
+        tostring(not not cfg.autoSpike), S.autoSwings)
+    if type(bi) == "table" then
+        local hitter = bi.lastHitter == nil and "-" or bi.lastHitter == LP.Character and "self" or "other"
+        detail = detail .. string.format(" live=%s to=%s team=%s touches=%s hitter=%s traj=%s",
+            tostring(not not bi.live), role(bi.toPlay), role(bi.team), tostring(tonumber(bi.touches) or "-"),
+            hitter, tostring(bi.traj ~= nil))
+    end
+    if q ~= nil then
+        detail = detail .. string.format(" q=%.2f qn=%.2f best=%s leaving=%s", q, qn, tostring(best), tostring(leaving))
+    end
+    spikeTrace("gate:" .. reason, detail)
+end
+local function tracedSpikeInput(stage, f)
+    if not spikeTraceActive() then return f() end
+    local ok, result = pcall(f)
+    spikeTraceResult(stage, ok, result)
+    if not ok then error(result, 0) end
+    return result
+end
 local function swing()
 	swung = true
 	S.autoSwings += 1
+	spikeTrace("normal:selected", "", true)
 	task.spawn(function()
-		IC.PrimaryDown()
+		tracedSpikeInput("normal:down", IC.PrimaryDown)
 		task.wait()
-		IC.PrimaryUp()
+		tracedSpikeInput("normal:up", IC.PrimaryUp)
 	end)
 end
 
@@ -802,7 +851,8 @@ end
 local function releaseFakeTap()
     if not fakeTapPending then return end
     fakeTapPending = false
-    pcall(origUp)
+    local ok, result = pcall(origUp)
+    spikeTraceResult("fake:up", ok, result)
 end
 local function clearSpecialJump()
     releaseFakeTap()
@@ -870,7 +920,9 @@ local function stepSpecialJump(mode, char)
         -- The fake is latched by specialJump.seenAir; reserve swung for real spike contact.
         jumpActionMode = "Fake Spike"
         fakeTapPending = true
+        spikeTrace("fake:selected", "", true)
         local pressed, err = pcall(origDown)
+        spikeTraceResult("fake:down", pressed, err)
         if not pressed then
             releaseFakeTap()
             warn("[Eze Hub] Fake Spike tap failed: " .. tostring(err))
@@ -932,27 +984,31 @@ conn(LP.CharacterAdded:Connect(watchSpecialManualJump))
 
 conn(RunService.Heartbeat:Connect(function()
 	local mode = IC.GetMode and IC.GetMode()
-	if stepSpecialJump(mode, LP.Character) then return end
+	if stepSpecialJump(mode, LP.Character) then spikeGate("special", mode) return end
 	if mode ~= "air" and mode ~= "serveAir" and mode ~= "serveToss" then
 		jumpActionMode = nil
 		swung, peak = false, 0
 		if azHold then azHold = nil pcall(IC.PrimaryUp) end
+		spikeGate("mode", mode)
 		return
 	end
 	local azureApproach = jumpActionMode == "Azure Spike" and azHold ~= nil
-	if swung or not IC.Enabled or not (cfg.autoSpike or useReach() or azureApproach) then return end
+	if swung or not IC.Enabled or not (cfg.autoSpike or useReach() or azureApproach) then
+		spikeGate(swung and "swung" or not IC.Enabled and "controller-disabled" or "auto-off", mode)
+		return
+	end
 	local ok, bi = pcall(IC.BallInfo)
-	if not ok or type(bi) ~= "table" then return end
+	if not ok or type(bi) ~= "table" then spikeGate("ball-info", mode) return end
 	local M = IC.Match
 	local char = LP.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not root or not M or not M.origin then return end
+	if not root or not M or not M.origin then spikeGate("root-or-match", mode, bi, M) return end
 	-- Do not hit during the toss; let the user jump before auto-swing.
-	if mode == "serveToss" then return end
+	if mode == "serveToss" then spikeGate("serve-toss", mode, bi, M) return end
 	local close = tonumber(bi.reticleCloseness) or 0
 	local ready = bi.reticleIdeal == true or (peak >= cfg.minCloseness and close < peak - 0.04)
 	local traj = bi.traj or (mode == "serveAir" and IC._lastTossTraj)
-	if not traj then return end
+	if not traj then spikeGate("no-traj", mode, bi, M) return end
 	local now = workspace:GetServerTimeNow()
 	if mode == "serveAir" then
 		if not IC.Serving or not cfg.autoSpike then return end
@@ -967,8 +1023,11 @@ conn(RunService.Heartbeat:Connect(function()
 		if close > peak then peak = close end
 		return
 	end
-	if not bi.live or bi.toPlay ~= M.myTeam or bi.team == nil or bi.lastHitter == char then return end
-	if bi.team == M.myTeam and (bi.touches or 0) >= 3 then return end
+	if not bi.live or bi.toPlay ~= M.myTeam or bi.team == nil or bi.lastHitter == char then
+		spikeGate(not bi.live and "not-live" or bi.toPlay ~= M.myTeam and "not-our-play" or bi.team == nil and "no-team" or "self-last-hitter", mode, bi, M)
+		return
+	end
+	if bi.team == M.myTeam and (bi.touches or 0) >= 3 then spikeGate("touch-limit", mode, bi, M) return end
 	local mods = Config.ComputeTraitModifiers(char) or {}
 	local reach, low, high = Config.GetSpikeReachBounds(mods, M.mode, false, false, root.Position.Y - M.origin.Y, IC.DeviceMode == "touch", IC.DeviceMode == "gamepad", 0, 0)
 	local vel = root.AssemblyLinearVelocity
@@ -990,12 +1049,14 @@ conn(RunService.Heartbeat:Connect(function()
 	S.lastQ = q
 	local best = ideal or (q >= cfg.minCloseness and qn < q)
 	local leaving = q > 0.05 and qn <= 0.01
+	spikeGate((best or leaving) and "ready" or "wait-quality", mode, bi, M, q, qn, best, leaving)
 
 	if not azureApproach and useReach() and cfg.autoSpike and q <= 0 and not reaching and longReachReady(traj, root, M, reach, low, high) then
 		local mid = (low + high) / 2
 		local nx = BallMath.PosAt(traj, now + 1 / 30).Y - (root.Position.Y + vel.Y / 30)
 		local _, dy = longReachReady(traj, root, M, reach, low, high)
 		if dy <= mid or nx < low or nx > high then
+			spikeTrace("reach:selected", "", true)
 			if azHold then
 				reachSwing(root, traj, M, mods, reach, low, high, function() azHold = nil origUp() end)
 			else
@@ -1004,7 +1065,7 @@ conn(RunService.Heartbeat:Connect(function()
 			return
 		end
 	end
-	if not cfg.autoSpike and not azureApproach then return end
+	if not cfg.autoSpike and not azureApproach then spikeGate("auto-off-after-reach", mode, bi, M) return end
 
 	if (cfg.azureHold or azureApproach) and mods.hasAngelicGrace then
 		local A = Config.AzureDragon or {}
@@ -1071,6 +1132,10 @@ local function trackSpeed()
 end
 
 local function rewrite(self, verb, vec, opts)
+	-- Existing observation hook only; never log targets, payloads or user data.
+	if spikeTraceActive() and (verb == "spike" or verb == "spikeStart" or verb == "spikeAim" or verb == "bump") then
+		spikeTrace("native:" .. verb, self == InputR and "input" or "aim", verb == "spike" or verb == "bump")
+	end
 	if not alive() or not cfg.silentAim or typeof(vec) ~= "Vector3" then return end
 	if verb == "curveAim" and S.adaptiveRedirect then return end
 	if not AIM_VERBS[verb] and not (cfg.aimServe and verb == "bump" and IC.Serving and IC.Tossed) then return end
@@ -1749,6 +1814,22 @@ liveLabel(st, function() return "Target: " .. S.lastSpot end)
 liveLabel(st, function() return "Last ball landed: " .. S.lastLand end)
 liveLabel(st, function() return string.format("Contact quality: %.2f  |  Spike speed: %.0f", S.lastQ or 0, S.spikeSpeed) end)
 liveLabel(st, function() return "Aimed: " .. S.aimed .. "  |  Auto swings: " .. S.autoSwings .. "  |  Long reach: " .. S.reachHits .. "  |  Redirects: " .. (S.redirects or 0) end)
+st:Button({ name = "Start Auto Spike Debug (20s)", Callback = function()
+    S.spikeTraceLog, S.spikeTraceSeen = {"Spike Evolved v" .. VERSION}, {}
+    S.spikeTraceStart = os.clock()
+    S.spikeTraceUntil = S.spikeTraceStart + 20
+    local selection = cfg.approachSpikeMode == "Fake Spike" and "Fake Spike" or cfg.approachSpikeMode == "Azure Spike" and "Azure Spike" or "Off"
+    spikeTrace("start", "mode=" .. selection .. " auto=" .. tostring(not not cfg.autoSpike)
+        .. " aim-hook=" .. tostring(not not canAim), true)
+    say("Auto Spike debug started. Reproduce once, then copy.")
+end })
+st:Button({ name = "Copy Auto Spike Debug", Callback = function()
+    S.spikeTraceUntil = nil
+    local log = table.concat(S.spikeTraceLog or {}, "\n")
+    if log == "" then say("Start Auto Spike Debug first.") return end
+    local ok = pcall(function() setclipboard(log) end)
+    if ok then say("Auto Spike debug copied.") else warn(log) end
+end })
 
 local def = win:Tab({ name = "Defense", icon = "lucide:shield" })
 local dsec = def:Section({ name = "Receive", side = "left" })
