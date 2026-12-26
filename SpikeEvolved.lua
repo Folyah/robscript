@@ -1,4 +1,4 @@
-local VERSION = "1.6.46"
+local VERSION = "1.6.47"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -399,13 +399,13 @@ local function computeSpot()
 	end
 	-- Approximate receiver clearance for a nominal straight path plus a
 	-- plausible curved-height envelope. This is NOT native ball physics.
-	-- Dive 28 / 0.34s and reaction/startup are hypothetical sensitivity
-	-- parameters from the offline lab, not verified game measurements.
+	-- Reaction, ordinary run and standing-contact estimates are hypothetical
+	-- offline sensitivity parameters, not verified native measurements.
 	local function trajectoryMargins(e, x, z, flight, arc, landingOnly)
 		local dx, dz = x - mx, z - mz
-		if dx <= 0.1 or flight <= 0 then return 99, 99, 99 end
+		if dx <= 0.1 or flight <= 0 then return 99, 99 end
 		local first = math.clamp(-mx / dx, 0, 1)
-		local stationary, runMargin, diveMargin = 99, 99, 99
+		local stationary, runMargin = 99, 99
 		local minH = math.max(0, e.y - 7)
 		local maxH = e.y + (e.air and 10 or 8)
 		local function sample(f)
@@ -424,8 +424,6 @@ local function computeSpot()
 			local closest = math.min(pd, math.sqrt(fx * fx + fz * fz))
 			stationary = math.min(stationary, pd - 4.5)
 			local ordinary = 4.5 + RUN * u
-			local dw = math.min(math.max(0, u - 0.08), 0.34)
-			local dive = 4.5 + RUN * math.max(0, u - dw) + 28 * dw / 0.34
 			-- Heading is a weak movement cue only. A stationary bump radius
 			-- remains unaffected even if the avatar faces the other way.
 			local turn = 0
@@ -443,7 +441,6 @@ local function computeSpot()
 				turn = math.min(0.35, 0.175 * (1 - alignment), RUN * u * 0.1)
 			end
 			runMargin = math.min(runMargin, closest - ordinary + turn)
-			diveMargin = math.min(diveMargin, closest - math.max(ordinary, dive) + turn)
 		end
 		-- Uniform samples across receiving half plus closest approach and
 		-- height-band entrance. Landing always included even with an air foe.
@@ -461,25 +458,27 @@ local function computeSpot()
 			if lowF <= highF then sample(math.clamp(closestF, lowF, highF)) end
 			sample(math.clamp(1 - maxH / cy, first, 1))
 		end
-		return stationary, runMargin, diveMargin
+		return stationary, runMargin
 	end
 	local n, bestI, bestScore = 0, nil, nil
 	local courtDiagonal = math.sqrt(depth * depth + (2 * hw) ^ 2)
-	-- Legal unblocked targets first. Within them, maximize the distance
-	-- to the NEAREST currently visible opposing player. Time, path,
-	-- line and net margins from the previous model are tie-breaks only.
+	-- Legal unblocked targets first. In the experimental model prefer a
+	-- nominal stationary-clear path, then maximize the distance to the
+	-- NEAREST currently visible opposing player. Run and safety break ties.
 	local function better(i, j)
 		if not j then return true end
 		if not adaptive then return candS[i] > candS[j] end
 		if candTier[i] ~= candTier[j] then return candTier[i] > candTier[j] end
-		if trajectory and candTier[i] == 2 then
-			-- A nominal stationary bump corridor matters more than endpoint
-			-- distance; never infer inability to bump from avatar heading.
-			if candClear[i] ~= candClear[j] then return candClear[i] > candClear[j] end
-			if candRisk[i] ~= candRisk[j] then return candRisk[i] > candRisk[j] end
+		if trajectory and candTier[i] == 2 and candClear[i] ~= candClear[j] then
+			-- Prefer a nominal path without standing-contact obstruction.
+			return candClear[i] > candClear[j]
 		end
 		if candTier[i] == 2 and candGap[i] ~= candGap[j] then
+			-- The current nearest-defender gap is primary within the clear tier.
 			return candGap[i] > candGap[j]
+		end
+		if trajectory and candTier[i] == 2 and candRisk[i] ~= candRisk[j] then
+			return candRisk[i] > candRisk[j]
 		end
 		return candS[i] > candS[j]
 	end
@@ -499,7 +498,7 @@ local function computeSpot()
 		local reach, gap, blocked, blockMargin = 99, 60, false, 99
 		local adaptiveReach, adaptiveGap, uncovered = 99, 60, 1
 		local nearestNowSq = math.huge
-		local stationaryPath, runPath, divePath = 99, 99, 99
+		local stationaryPath, runPath = 99, 99
 		local arc = trajectory and math.min(10, gravity * flight * flight / 8) or 0
 		local blockThreat, pathThreat = 0, 0
 		local occupied, occupationDistance = false, 99
@@ -517,10 +516,9 @@ local function computeSpot()
 					-- A verified Azure bypass only suppresses the airborne
 					-- net blocker interception; always score the landing.
 					local landingOnly = azureOpenOnly and e.air and e.nowX < 8
-					local st, run, dive = trajectoryMargins(e, x, z, flight, arc, landingOnly)
+					local st, run = trajectoryMargins(e, x, z, flight, arc, landingOnly)
 					stationaryPath = math.min(stationaryPath, st)
 					runPath = math.min(runPath, run)
-					divePath = math.min(divePath, dive)
 				end
 				nearestNowSq = math.min(nearestNowSq, (e.nowX - x)^2 + (e.nowZ - z)^2)
 				local recovery, closest = arrival(e, x, z, flight)
@@ -695,7 +693,7 @@ local function computeSpot()
 				local netMargin = not serving and mx < -0.5 and cy * x / (x - mx) - netClear or 10
 				local safety = 1.7 * math.max(0, 2.5 - courtMargin) + 1.5 * math.max(0, 1.5 - netMargin)
 				candClear[n] = stationaryPath > 0 and 1 or 0
-				candRisk[n] = 0.45 * runPath + 0.55 * divePath - safety - 2 * blockThreat
+				candRisk[n] = runPath - safety - 2 * blockThreat
 			end
 		end
 		if eligible(n) and better(n, bestI) then bestI, bestScore = n, score end
@@ -903,7 +901,7 @@ local function computeSpot()
 	S.lastSpot = string.format("depth %.1f, side %.1f, contact %.2fm, zone %s", bx, bz, meters, zone)
 	if adaptive and #foes > 0 and courtDiagonal > 0 then
 		S.lastSpot ..= string.format(" | nearest defender %.1f%% of court diagonal", math.sqrt(candGap[near]) / courtDiagonal * 100)
-		if trajectory then S.lastSpot ..= string.format(" | path margin %.1f (estimated)", candRisk[near]) end
+		if trajectory then S.lastSpot ..= string.format(" | stationary path %s | run/safety %.1f (estimated)", candClear[near] == 1 and "clear" or "covered", candRisk[near]) end
 	end
 end
 
@@ -2275,7 +2273,7 @@ toggle(sa, "Prioritize Edges & Corners", "edgePriority")
 toggle(sa, "Adaptive Defense Aim", "adaptiveDefenseAim")
 sa:Label({ name = "Adaptive Defense Aim: distance to the nearest defender. Requires Silent Aim." })
 toggle(sa, "Adaptive Trajectory Aim (Experimental)", "adaptiveTrajectoryAim")
-sa:Label({ name = "Practice model: compares nominal path, standing bump, movement and hypothetical dive reach. Not calibrated to native physics. OFF restores distance mode; serves require Aim Serves Too." })
+sa:Label({ name = "Practice model: nominal stationary-clear path first, nearest defender gap second, running/safety break ties. No dive prediction; not calibrated to native physics. OFF restores distance mode; serves require Aim Serves Too." })
 toggle(sa, "Aim Serves Too", "aimServe")
 sa:Dropdown({ name = "Aim Style", items = { "Open Spot", "Corners & Lines" }, default = cfg.aimStyle, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
