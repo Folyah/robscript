@@ -1,4 +1,4 @@
-local VERSION = "1.6.43"
+local VERSION = "1.6.44"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -116,10 +116,6 @@ do
             facingConn:Disconnect()
             return
         end
-        if not S.instantDive then
-            if next(markers) then S.clearFacingArrows() end
-            return
-        end
         local M, mine = IC.Match, LP.Character
         local team = M and M.myTeam
         if M ~= oldMatch or team ~= oldTeam or mine ~= oldCharacter then
@@ -188,7 +184,6 @@ end
 local function toggleInstantDive()
     if not alive() then return end
     S.instantDive = not S.instantDive
-    if not S.instantDive then S.clearFacingArrows() end
     updateInstantButton()
 end
 
@@ -330,13 +325,13 @@ local function computeSpot()
 	local meters = Config.StudsToContactMeters(cy)
 	local minX = meters >= 4 and 2.5 or meters >= 3.6 and 4 or 7.6
 	local mx, mz = (root.Position.X - o.X) * side, root.Position.Z - o.Z
-	local speed = math.max(S.spikeSpeed, 30)
+	local speed = math.max(IC.Serving and cfg.adaptiveDefenseAim and cfg.aimServe and (S.serveSpeed or 75) or S.spikeSpeed, 30)
 	local netClear = Config.NetHeight + Config.Ball.Radius + 1.6
 	local serving = IC.Serving == true
 	-- Azure Spike: optionally target vacant landing spots without solving
 	-- a path around net-side defenders; legal net clearance still applies.
 	local azureOpenOnly = false
-	if cfg.azureOpenOnly and cfg.approachSpikeMode == "Azure Spike" then
+	if (not serving or not cfg.adaptiveDefenseAim or not cfg.aimServe) and cfg.azureOpenOnly and cfg.approachSpikeMode == "Azure Spike" then
 		local ok, mods = pcall(Config.ComputeTraitModifiers, LP.Character)
 		azureOpenOnly = ok and type(mods) == "table" and not not mods.hasAngelicGrace
 	end
@@ -345,13 +340,13 @@ local function computeSpot()
 	local high = not serving and meters >= 3.6
 	-- Re-evaluate every visible defender for each landing spot.
 	-- With no defender model, fall back to edge-priority scoring.
-	local adaptive = cfg.adaptiveDefenseAim and not serving
+	local adaptive = cfg.adaptiveDefenseAim and (not serving or cfg.aimServe)
 	if S.scanCost > 0.003 then S.coarse = true
 	elseif adaptive and S.scanCost < 0.0015 then S.coarse = false end
 	local step = S.coarse and 2 or 1
 	-- On an actual contact, use the ball's X/Z as well as its height when
 	-- it is plausibly close to the player (long-reach contacts included).
-	if adaptive and IC.GetMode and IC.GetMode() ~= "ground" then
+	if adaptive and not serving and IC.GetMode and IC.GetMode() ~= "ground" then
 		local ok, bi = pcall(IC.BallInfo)
 		if ok and type(bi) == "table" and bi.traj then
 			local posOK, ball = pcall(BallMath.PosAt, bi.traj, workspace:GetServerTimeNow())
@@ -362,8 +357,33 @@ local function computeSpot()
 			end
 		end
 	end
+	-- Precompute bounded motion once per scan, rather than per grid cell.
+	if adaptive then
+		for _, e in ipairs(foes) do
+			local vx, vz = e.vx or 0, e.vz or 0
+			local magnitude = math.sqrt(vx * vx + vz * vz)
+			local scale = magnitude > RUN and RUN / magnitude or 1
+			e.aimVX, e.aimVZ = vx * scale, vz * scale
+		end
+	end
+	local function arrival(e, px, pz, time)
+		local reaction = math.min(REACT, time)
+		local dx0, dz0 = e.nowX - px, e.nowZ - pz
+		local pd = math.sqrt(dx0 * dx0 + dz0 * dz0)
+		local dx1, dz1 = dx0 + e.aimVX * reaction, dz0 + e.aimVZ * reaction
+		local fd = math.sqrt(dx1 * dx1 + dz1 * dz1)
+		local stationary = pd <= 4.5 and 0 or reaction + (pd - 4.5) / RUN
+		local momentum = reaction + math.max(0, fd - 4.5) / RUN
+		return math.min(stationary, momentum), math.min(pd, fd)
+	end
 	local n, bestI, bestScore = 0, nil, nil
+	local seenCandidate = adaptive and {} or nil
 	local function evaluateSpot(x, z)
+		if seenCandidate then
+			local key = string.format("%.3f:%.3f", x, z)
+			if seenCandidate[key] then return end
+			seenCandidate[key] = true
+		end
 		local clears = serving or mx >= -0.5 or cy * x / (x - mx) >= netClear
 		local depthPart = (x - minX) / math.max(ex - minX, 0.001)
 		local flight = math.sqrt((x - mx) ^ 2 + (z - mz) ^ 2 + cy * cy) / speed
@@ -377,50 +397,40 @@ local function computeSpot()
 			if d < gap then gap = d end
 			local t = REACT + math.max(0, d - 4.5) / RUN
 			if adaptive then
-				-- Predict defender recovery by the ball's arrival time, not
-				-- just their position when the spike was started.
-				local lead = math.clamp(flight - REACT, 0, 0.65)
-				local fx = math.clamp(e.x + (e.vx or 0) * lead, 0, ex)
-				local fz = math.clamp(e.z + (e.vz or 0) * lead, -sz, sz)
-				local futureDist = math.sqrt((fx - x) ^ 2 + (fz - z) ^ 2)
-				local presentDist = math.sqrt((e.nowX - x) ^ 2 + (e.nowZ - z) ^ 2)
-				-- Reject a predicted landing on someone already there, even
-				-- if their current velocity suggests they might move away.
-				local closest = math.min(presentDist, futureDist)
+				-- Two conservative motion scenarios: a defender can stop/turn,
+				-- or carry capped momentum through the initial reaction. Never
+				-- credit the same interval twice or clamp a defender into court.
+				local vx = e.aimVX
+				local recovery, closest = arrival(e, x, z, flight)
 				occupationDistance = math.min(occupationDistance, closest)
 				if closest < 7 then occupied = true end
-				adaptiveGap = math.min(adaptiveGap, futureDist)
-				local recovery = REACT + math.max(0, futureDist - 4.5) / RUN
+				adaptiveGap = math.min(adaptiveGap, closest)
 				adaptiveReach = math.min(adaptiveReach, recovery)
-				-- Each defender's likely coverage reduces the chance this
-				-- landing spot stays open. The estimate is not a server hit test.
-				local coverage = math.clamp(0.5 - (recovery - flight) / 0.4, 0, 1)
-				uncovered *= 1 - coverage
-				-- A back-court player can touch the ball before it reaches
-				-- a vacant landing spot. Check the projected crossing there.
-				local dx = x - mx
-				-- Azure Open Spot intentionally ignores airborne net blockers;
-				-- landing occupation is still checked for every defender.
+				local margin = recovery - flight
+				local escape = 0.5 + 0.5 * margin / (math.abs(margin) + 0.25)
+				uncovered *= escape
+				-- Estimate interception along the nominal path, independent of
+				-- landing coverage. Sample the nearest point and the defender's
+				-- current/short-momentum rows; do not assume every grounded
+				-- receiver is a blocker. Serve uses the same receive model.
+				local dx, dz = x - mx, z - mz
 				local bypass = azureOpenOnly and e.air and e.nowX < 8
 				if dx > 0.1 and not bypass then
-					local f = (e.nowX - mx) / dx
-					if f > 0.05 and f < 0.95 then
-						local crossT = math.clamp(f * flight, 0, 0.65)
-						local projectedX = e.nowX + e.vx * crossT
-						local crossing = (projectedX - mx) / dx
-						if crossing > 0.05 and crossing < 0.95 then
-							local projectedZ = e.nowZ + e.vz * crossT
-							local lateral = math.abs(mz + (z - mz) * crossing - projectedZ)
-							local height = cy * (1 - crossing)
-							if height <= e.y + (e.air and 10 or 8) and height >= math.max(0, e.y - 7) then
-								local reachable = 4.5 + math.max(0, crossT - REACT) * RUN
-								pathThreat = math.max(pathThreat, math.clamp((reachable + 2.5 - lateral) / (reachable + 0.5), 0, 1))
-							end
-						end
+					local function pathAt(f)
+						if f <= 0.05 or f >= 0.95 then return end
+						local height = cy * (1 - f)
+						if height < math.max(0, e.y - 7) or height > e.y + (e.air and 10 or 8) then return end
+						local at = f * flight
+						local t = arrival(e, mx + dx * f, mz + dz * f, at)
+						pathThreat = math.max(pathThreat, math.clamp((0.18 - (t - at)) / 0.5, 0, 1))
 					end
+					local f = (e.nowX - mx) / dx
+					pathAt(f)
+					pathAt((e.nowX + vx * math.min(REACT, math.max(0, f * flight)) - mx) / dx)
+					pathAt(((e.nowX - mx) * dx + (e.nowZ - mz) * dz) / (dx * dx + dz * dz))
 				end
 			end
-			if adaptive and not azureOpenOnly and (e.x > -1.5 and e.x < 8 or e.nowX > -1.5 and e.nowX < 8) then
+			if adaptive and not serving and not azureOpenOnly and (e.x > -1.5 and e.x < 8 or e.nowX > -1.5 and e.nowX < 8) then
 				-- Estimate where a blocker will be when the shot crosses
 				-- their row, using both their present position and velocity.
 				local dx = x - mx
@@ -517,20 +527,19 @@ local function computeSpot()
 				-- near-net, deep, sideline or corner shots a bonus.
 				local openScore = uncovered * (1 - blockThreat * 0.85) * (1 - pathThreat * 0.80)
 				local courtMargin = math.min(x, depth - x, hw - math.abs(z))
-				local netMargin = mx < -0.5 and cy * x / (x - mx) - netClear or 10
+				local netMargin = not serving and mx < -0.5 and cy * x / (x - mx) - netClear or 10
 				local lineRisk = math.max(0, 2 - courtMargin) * 10
 				local netRisk = math.max(0, 1.5 - netMargin) * 18
-				score = openScore * 1000
-					+ math.clamp(margin, -1.5, 1.5) * 100
-					+ math.min(adaptiveGap, 32) * 1.5 - flight * 12 - lineRisk - netRisk
+				local signed = margin / (math.abs(margin) + 0.4)
+				score = openScore * 700 + signed * 160 + math.min(adaptiveGap, 32) * 0.75
+					- blockThreat * 100 - pathThreat * 180 - flight * 4 - lineRisk - netRisk
 				if #foes == 0 then
 					-- No identified opponents: favor generous legal margins.
 					score = math.min(courtMargin, 8) * 10
 						+ math.clamp(netMargin, 0, 5) * 5 - flight * 12
 				end
-				-- A free target is always preferred to the position occupied
-				-- by an opponent, regardless of the soft recovery estimate.
-				if occupied then score = -300 + math.min(occupationDistance, 7) * 12 - flight end
+				-- Occupation is a penalty, not a reset that erases other risks.
+				if occupied then score -= math.max(0, 7 - occupationDistance) * 12 end
 			else
 				-- Legacy behavior remains byte-for-byte equivalent when OFF.
 				local defenseMargin = reach - flight
@@ -540,7 +549,7 @@ local function computeSpot()
 				score += math.min(gap, 18) * 0.15 + edgeAffinity * 5 + cornerAffinity * 1.5 - flight * 1.5
 			end
 			-- Keep existing blocker rejection as the first priority.
-			if blocked then score = -500 + math.clamp(blockMargin, -10, 0) * 30 - flight end
+			if blocked then score = (adaptive and -2000 or -500) + math.clamp(blockMargin, -10, 0) * 30 - flight end
 			if not clears then score = -1e8 end
 		elseif classic then
 			score = math.min(gap, 16) + gap * 0.1 + 1.5 * (math.abs(z) / sz) ^ 4
@@ -607,7 +616,7 @@ local function computeSpot()
 	-- applied when the projection is close enough to the requested aim.
 	local checked = {}
 	local function validProjection(i)
-		if not adaptive then return true end
+		if not adaptive or serving then return true end
 		if checked[i] ~= nil then return checked[i] end
 		local tx, tz = candX[i], candZ[i]
 		local gravity = tonumber(Config.WorldGravity)
@@ -626,14 +635,16 @@ local function computeSpot()
 				local drift = math.sqrt((lx - tx) ^ 2 + (lz - tz) ^ 2)
 				if drift <= 10 then
 					if lx < INSET or lx > ex or math.abs(lz) > sz then safe = false end
-					if safe then
+					-- Reject an otherwise open request only if a credible drift
+					-- puts it within actual contact reach of a defender. Do not
+					-- reject every merely covered target in a contested court.
+					if safe and drift > 1.5 then
 						for _, e in ipairs(foes) do
-							local lead = math.clamp(t - REACT, 0, 0.65)
-							local fx = math.clamp(e.x + e.vx * lead, 0, ex)
-							local fz = math.clamp(e.z + e.vz * lead, -sz, sz)
-							local present = math.sqrt((lx - e.nowX) ^ 2 + (lz - e.nowZ) ^ 2)
-							local future = math.sqrt((lx - fx) ^ 2 + (lz - fz) ^ 2)
-							if math.min(present, future) < 7 then safe = false break end
+							local _, projectedGap = arrival(e, lx, lz, t)
+							local _, requestedGap = arrival(e, tx, tz, t)
+							if projectedGap <= 4.5 and requestedGap > 5.5 then
+								safe = false break
+							end
 						end
 					end
 				end
@@ -653,7 +664,26 @@ local function computeSpot()
 				if not bestScore or candS[i] > bestScore then bestI, bestScore = i, candS[i] end
 			end
 		end
-		if bestI and not validProjection(bestI) then bestI, bestScore = nil, nil end
+		if bestI and not validProjection(bestI) then
+			-- Dense refinement can consume the primary validation budget.
+			-- Try the best remaining candidate in each of nine court zones.
+			local zones = {}
+			for i = 1, n do
+				if candS[i] > -1e7 then
+					local ix = math.clamp(math.floor((candX[i] - minX) / math.max(ex - minX, 0.001) * 3), 0, 2)
+					local iz = math.clamp(math.floor((candZ[i] + sz) / math.max(2 * sz, 0.001) * 3), 0, 2)
+					local k = ix * 3 + iz + 1
+					if not zones[k] or candS[i] > candS[zones[k]] then zones[k] = i end
+				end
+			end
+			bestI, bestScore = nil, nil
+			for k = 1, 9 do
+				local i = zones[k]
+				if i and validProjection(i) and (not bestScore or candS[i] > bestScore) then
+					bestI, bestScore = i, candS[i]
+				end
+			end
+		end
 	end
 	if not bestI or ((cfg.edgePriority or adaptive) and bestScore <= -1e7) then S.spot = nil return end
 	local floor = bestScore - (adaptive and 8 or cfg.edgePriority and 0.25 or classic and 2.5 or 0.25)
@@ -1416,6 +1446,17 @@ local function trackSpeed()
 	end
 end
 
+local function trackServeSpeed(match, char, prior, side)
+	task.wait(0.12)
+	if not alive() or IC.Match ~= match or LP.Character ~= char then return end
+	local ok, bi = pcall(IC.BallInfo)
+	if ok and type(bi) == "table" and bi.traj and bi.traj ~= prior
+		and bi.traj.V and bi.lastHitter == char and bi.traj.V.X * side > 12 then
+		local v = bi.traj.V.Magnitude
+		if v > 20 and v < 400 then S.serveSpeed = (S.serveSpeed or 75) * 0.6 + v * 0.4 end
+	end
+end
+
 local function rewrite(self, verb, vec, opts)
 	-- Existing observation hook only; never log targets, payloads or user data.
 	if spikeTraceActive() and (verb == "spike" or verb == "spikeStart" or verb == "spikeAim" or verb == "bump") then
@@ -1425,7 +1466,8 @@ local function rewrite(self, verb, vec, opts)
 	if verb == "curveAim" and S.adaptiveRedirect then return end
 	if not AIM_VERBS[verb] and not (cfg.aimServe and verb == "bump" and IC.Serving and IC.Tossed) then return end
 	-- Update the aim from the latest defender positions at the actual hit.
-	if verb == "spike" and cfg.adaptiveDefenseAim then
+	if cfg.adaptiveDefenseAim and (verb == "spike"
+		or (verb == "bump" and cfg.aimServe and IC.Serving and IC.Tossed)) then
 		S.spot, S.dir, S.pitch, S.curveFrom = nil, nil, nil, nil
 		local ok = pcall(computeSpot)
 		if not ok or not S.spot then return end
@@ -1445,6 +1487,13 @@ local function rewrite(self, verb, vec, opts)
 		S.aimed += 1
 		if type(opts) == "table" and not opts.dumpSpike then
 			opts.curveFrom = cfg.curve and S.hasCurve and S.curveFrom or nil
+		end
+		if verb == "bump" and cfg.adaptiveDefenseAim and cfg.aimServe and IC.Serving and IC.Tossed then
+			local match = IC.Match
+			local ok, before = pcall(IC.BallInfo)
+			if match and ok and type(before) == "table" then
+				task.defer(trackServeSpeed, match, LP.Character, before.traj, match.myTeam == 1 and 1 or -1)
+			end
 		end
 		if verb == "spike" then
 			task.defer(trackSpeed)
@@ -2126,7 +2175,7 @@ toggle(dsec, "Auto Dive", "autoDive")
 dsec:Slider({ name = "Dive Reach (studs)", min = 0, max = 100, default = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100), decimals = 0, Callback = setCfg("diveReach") })
 dsec:Slider({ name = "Dive Reaction (seconds)", min = 0.2, max = 1.2, default = math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2), decimals = 2, Callback = setCfg("diveLead") })
 dsec:Label({ name = "Instant Dive (Z): reacts globally and immediately to new OPPONENT SPIKES and SERVES only, not bumps or sets. Uses rally-start and trajectory signals for serves; spike filtering is unchanged. Z OFF restores normal timed dives." })
-dsec:Label({ name = "Instant Dive also shows bright arrows of opponents' avatar heading (not their aiming camera)." })
+dsec:Label({ name = "Opponent heading arrows are always visible in a match (avatar heading, not aiming camera)." })
 dsec:Label({ name = "Reach sets the maximum distance; Reaction determines how early the dive starts. Too early may miss the ball." })
 toggle(dsec, "Auto Move To Ball", "autoMove")
 toggle(dsec, "Infinite Stamina", "infStamina")
