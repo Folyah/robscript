@@ -1,4 +1,4 @@
-local VERSION = "1.6.39"
+local VERSION = "1.6.40"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -199,7 +199,11 @@ local function computeSpot()
 	local serving = IC.Serving == true
 	-- Azure Spike: optionally target vacant landing spots without solving
 	-- a path around net-side defenders; legal net clearance still applies.
-	local azureOpenOnly = cfg.azureOpenOnly and cfg.approachSpikeMode == "Azure Spike"
+	local azureOpenOnly = false
+	if cfg.azureOpenOnly and cfg.approachSpikeMode == "Azure Spike" then
+		local ok, mods = pcall(Config.ComputeTraitModifiers, LP.Character)
+		azureOpenOnly = ok and type(mods) == "table" and not not mods.hasAngelicGrace
+	end
 	if serving then minX = 16 end
 	local classic = serving or cfg.aimStyle == "Corners & Lines"
 	local high = not serving and meters >= 3.6
@@ -285,11 +289,17 @@ local function computeSpot()
 				-- their row, using both their present position and velocity.
 				local dx = x - mx
 				if dx > 0.1 then
-					local miss, ballHeight = 99, nil
+					-- A narrower lateral miss is relevant only at a reachable height.
+					-- Check each crossing independently, then keep the tightest valid one.
+					local minHeight = e.air and e.y - 8 or 0
+					local maxHeight = e.y + (e.air and 9 or 15)
+					local miss = math.huge
 					local fNow = (e.nowX - mx) / dx
 					if fNow > 0 and fNow < 1 then
-						miss = math.abs(mz + (z - mz) * fNow - e.nowZ)
-						ballHeight = cy * (1 - fNow)
+						local height = cy * (1 - fNow)
+						if height >= minHeight and height <= maxHeight then
+							miss = math.abs(mz + (z - mz) * fNow - e.nowZ)
+						end
 					end
 					local atX = math.clamp(e.nowX + e.vx * math.min(flight * 0.35, 0.5), 0, 8)
 					local f = (atX - mx) / dx
@@ -297,16 +307,14 @@ local function computeSpot()
 					local projectedX = e.nowX + e.vx * crossT
 					local fCross = (projectedX - mx) / dx
 					if fCross > 0 and fCross < 1 then
-						local projectedZ = e.nowZ + e.vz * crossT
-						local projectedMiss = math.abs(mz + (z - mz) * fCross - projectedZ)
-						if projectedMiss < miss then
-							miss, ballHeight = projectedMiss, cy * (1 - fCross)
+						local height = cy * (1 - fCross)
+						if height >= minHeight and height <= maxHeight then
+							local projectedZ = e.nowZ + e.vz * crossT
+							local projectedMiss = math.abs(mz + (z - mz) * fCross - projectedZ)
+							miss = math.min(miss, projectedMiss)
 						end
 					end
-					local canReachHeight = ballHeight and
-						ballHeight <= e.y + (e.air and 9 or 15) and
-						ballHeight >= (e.air and e.y - 8 or 0)
-					if canReachHeight then
+					if miss < math.huge then
 						local width = e.air and 6.5 or 4.5
 						local clearance = miss - width
 						blockMargin = math.min(blockMargin, clearance)
