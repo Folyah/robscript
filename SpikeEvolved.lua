@@ -1,4 +1,4 @@
-local VERSION = "1.6.42"
+local VERSION = "1.6.43"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -1044,7 +1044,7 @@ local function specialGrounded(char)
     return (not IC.Serving and mode == "ground" or tossedServeMode(mode) and mode == "serveToss")
         and hum and hum.FloorMaterial ~= Enum.Material.Air
 end
--- Optional serve-only pulse. One token per serving context, no deferred tasks.
+-- Optional grounded serve-only pulse. One window per serve; no deferred tasks.
 do
     local pulse
     function S.releaseServeM1Pulse()
@@ -1057,63 +1057,59 @@ do
         S.releaseServeM1Pulse()
         if pulse then pulse.done = true end
     end
-    function S.armServeM1Pulse(char)
-        if not cfg.serveM1Pulse or not alive() or not IC.Enabled or not IC.Match
-            or not char or char ~= LP.Character or S.thunderDispatching then return end
-        if not tossedServeMode(IC.GetMode and IC.GetMode()) then return end
-        if pulse then
-            if pulse.char == char and pulse.match == IC.Match then return end
-            S.stopServeM1Pulse()
-        end
-        pulse = {char = char, match = IC.Match, armedUntil = os.clock() + 2, nextDown = 0}
-    end
     function S.stepServeM1Pulse(mode, char, specialHandled)
-        local serving = not not IC.Serving
-        if not alive() or not serving or not IC.Match or not char
-            or (pulse and (pulse.char ~= char or pulse.match ~= IC.Match)) then
+        local M = IC.Match
+        if not alive() or not IC.Serving or not M or not char or char ~= LP.Character then
             S.stopServeM1Pulse()
             pulse = nil
-            return false
+            return
         end
-        -- Selected pulse owns only this serve's M1 automation, never rallies.
-        local owns = mode == "serveAir" and (cfg.serveM1Pulse or (pulse and pulse.started))
-        if not pulse then return owns end
-        if not cfg.serveM1Pulse or not IC.Enabled then S.stopServeM1Pulse() return owns end
-        if pulse.done then return owns end
-        local now = os.clock()
-        if (pulse.deadline and now >= pulse.deadline)
-            or (not pulse.started and now >= pulse.armedUntil) then
+        if pulse and (pulse.char ~= char or pulse.match ~= M) then
             S.stopServeM1Pulse()
-            return owns
+            pulse = nil
         end
+        if not cfg.serveM1Pulse or not IC.Enabled then
+            S.stopServeM1Pulse()
+            return
+        end
+        if pulse and pulse.done then return end
         local hum = specialHumanoid(char)
-        local airborne = mode == "serveAir" and hum and hum.FloorMaterial == Enum.Material.Air
-        if not airborne then
-            if pulse.started or not tossedServeMode(mode) then S.stopServeM1Pulse() end
-            return owns
+        local material = hum and hum.FloorMaterial
+        local grounded = material ~= nil and material ~= Enum.Material.Air
+            and (mode == "ground" or mode == "serveToss")
+        if not grounded then
+            if pulse then
+                S.stopServeM1Pulse()
+            elseif material == Enum.Material.Air or mode == "air" or mode == "serveAir" then
+                -- Never start a fresh auto window after landing in the same serve.
+                pulse = {char = char, match = M, done = true}
+            end
+            return
         end
-        if not pulse.started then
-            pulse.started = true
-            pulse.deadline = now + 1
-            if swung or reaching or azHold then S.stopServeM1Pulse() return true end
+        local now = os.clock()
+        if pulse and (now >= pulse.deadline or pulse.count >= 10) then
+            S.stopServeM1Pulse()
+            return
         end
-        -- Yield to real mouse input and chat; fail closed if input state is unavailable.
+        -- Wait for input ownership before starting; abort an active window on manual input.
         local inputOK, manual = pcall(function()
             return UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
                 or UIS:GetFocusedTextBox() ~= nil
         end)
-        if not inputOK or manual or reaching or azHold then
-            S.stopServeM1Pulse()
-            return true
+        if not inputOK or manual or reaching or azHold or specialHandled or fakeTapPending then
+            if pulse then S.stopServeM1Pulse() end
+            return
         end
-        -- Fake owns its initial single tap. It is released before the next pulse.
-        if specialHandled or fakeTapPending or now < pulse.nextDown then return true end
+        if not pulse then
+            pulse = {char = char, match = M, deadline = now + 1, nextDown = now, count = 0}
+        end
+        if now < pulse.nextDown then return end
         pulse.nextDown = now + 0.10
+        pulse.count = pulse.count + 1
         pulse.held = true
         local ok, result = pcall(origDown)
         spikeTraceResult("serve-pulse:down", ok, result)
         if not ok then S.stopServeM1Pulse() end
-        return true
     end
 end
 
@@ -1220,7 +1216,6 @@ end
 IC.JumpDown = function(...)
     local char = LP.Character
     local servingFirstJump = specialGrounded(char) and IC.Serving and IC.Tossed
-    if servingFirstJump then S.armServeM1Pulse(char) end
     if not S.thunderDispatching then thunderTrace("first-down", servingFirstJump and "serve-intent" or "public", char, true) end
     if specialGrounded(char) then pcall(armSpecialJump, char, true, true) end
     local results = table.pack(origJumpDown(...))
@@ -1252,9 +1247,6 @@ local function watchSpecialManualJump(char)
                 or oldState == Enum.HumanoidStateType.RunningNoPhysics
                 or oldState == Enum.HumanoidStateType.Landed
             local sampledGround = specialGroundChar == char and specialGroundMatch == IC.Match
-            if (fromGround or sampledGround) and tossedServeMode(IC.GetMode and IC.GetMode()) then
-                S.armServeM1Pulse(char)
-            end
             thunderTrace("native-jump", (fromGround or sampledGround) and "ground-observed" or "no-ground-observed", char, true)
             pcall(armSpecialJump, char, false, fromGround)
             -- Fallback for native manual jump calls bypassing IC.JumpDown.
@@ -1276,7 +1268,8 @@ conn(RunService.Heartbeat:Connect(function()
 	local mode = IC.GetMode and IC.GetMode()
 	S.releaseServeM1Pulse()
 	local specialHandled = stepSpecialJump(mode, LP.Character)
-	if S.stepServeM1Pulse(mode, LP.Character, specialHandled) or specialHandled then spikeGate("special", mode) return end
+	S.stepServeM1Pulse(mode, LP.Character, specialHandled)
+	if specialHandled then spikeGate("special", mode) return end
 	if mode ~= "air" and mode ~= "serveAir" and mode ~= "serveToss" then
 		jumpActionMode = nil
 		swung, peak = false, 0
@@ -2080,7 +2073,7 @@ sa:Label({ name = "Legacy immediate turning when Smooth Turn Until Spike is disa
 local st = atk:Section({ name = "Spike", side = "right" })
 toggle(st, "Auto Spike Timing", "autoSpike")
 toggle(st, "Serve M1 Pulse (1s)", "serveM1Pulse")
-st:Label({ name = "Only after your manual jump serve: taps M1 for up to 1 second in the air, replaces Auto Spike Timing for that serve, and stops on manual M1 or serve end." })
+st:Label({ name = "Optional: taps M1 for up to 1 second only while grounded during your own serve. Stops on jump, manual M1 or serve end." })
 st:Slider({ name = "Min Contact Quality", min = 0.2, max = 1, default = cfg.minCloseness, decimals = 2, Callback = setCfg("minCloseness") })
 st:Label({ name = "Jump as usual. For jump serves, toss and jump manually; Auto Spike waits for airborne contact." })
 toggle(st, "Auto Approach + Jump", "autoApproach")
