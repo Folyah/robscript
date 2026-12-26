@@ -1,4 +1,4 @@
-local VERSION = "1.6.45"
+local VERSION = "1.6.46"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -30,7 +30,7 @@ if not loaded then
 	return
 end
 
-local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, serveM1Pulse = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, thunderJumpLead = 1.06, jumpControlHold = 0.35, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, adaptiveDefenseAim = false, smoothAimTurn = true, smoothTurnSpeed = 300, aimStyle = "Open Spot", approachSpikeMode = "Off", azureOpenOnly = false, autoReload = true, infStamina = false, snipeTech = false }
+local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, serveM1Pulse = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, thunderJumpLead = 1.06, jumpControlHold = 0.35, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, adaptiveDefenseAim = false, adaptiveTrajectoryAim = false, smoothAimTurn = true, smoothTurnSpeed = 300, aimStyle = "Open Spot", approachSpikeMode = "Off", azureOpenOnly = false, autoReload = true, infStamina = false, snipeTech = false }
 pcall(function() for k, v in pairs(Http:JSONDecode(readfile(CFG_FILE))) do if cfg[k] ~= nil then cfg[k] = v end end end)
 local function saveCfg() pcall(function() writefile(CFG_FILE, Http:JSONEncode(cfg)) end) end
 
@@ -285,9 +285,15 @@ local function enemies(o, side, depth, hw)
 		local d = r.Position + Vector3.new(v.X, 0, v.Z) * REACT - o
 		if d.X * side > -1.5 and math.abs(d.X) < depth + 12 and math.abs(d.Z) < hw + 12 and math.abs(d.Y) < 40 then
 			local hum = m:FindFirstChildOfClass("Humanoid")
+			local hx, hz
+			if cfg.adaptiveTrajectoryAim then
+				local look = r.CFrame.LookVector
+				local flat = math.sqrt(look.X * look.X + look.Z * look.Z)
+				if flat > 0.01 then hx, hz = look.X * side / flat, look.Z / flat end
+			end
 			table.insert(list, {
 				x = d.X * side, z = d.Z, nowX = pos.X * side, nowZ = pos.Z,
-				vx = v.X * side, vz = v.Z, y = pos.Y,
+				vx = v.X * side, vz = v.Z, y = pos.Y, hx = hx, hz = hz,
 				air = pos.Y > 5 or (hum and hum.FloorMaterial == Enum.Material.Air),
 			})
 		end
@@ -314,7 +320,7 @@ local function contactY(root, o)
 	return math.max(root.Position.Y - o.Y + 4, IC.Serving and 0 or 16)
 end
 
-local candX, candZ, candS, candGap, candTier = {}, {}, {}, {}, {}
+local candX, candZ, candS, candGap, candTier, candRisk, candClear = {}, {}, {}, {}, {}, {}, {}
 local function computeSpot()
 	local M, o, side, depth, hw = geo()
 	local root = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
@@ -341,9 +347,9 @@ local function computeSpot()
 	-- Re-evaluate every visible defender for each landing spot.
 	-- Without a defender model, Adaptive Aim uses legal safety margins.
 	local adaptive = cfg.adaptiveDefenseAim and (not serving or cfg.aimServe)
+	local trajectory = adaptive and cfg.adaptiveTrajectoryAim and #foes > 0
 	if S.scanCost > 0.003 then S.coarse = true
 	elseif adaptive and S.scanCost < 0.0015 then S.coarse = false end
-	local step = S.coarse and 2 or 1
 	-- On an actual contact, use the ball's X/Z as well as its height when
 	-- it is plausibly close to the player (long-reach contacts included).
 	if adaptive and not serving and IC.GetMode and IC.GetMode() ~= "ground" then
@@ -357,6 +363,18 @@ local function computeSpot()
 			end
 		end
 	end
+	-- Confidence check for the optional hypothetical trajectory ranker.
+	local function finite(v) return type(v) == "number" and v == v and math.abs(v) < math.huge end
+	if trajectory then
+		trajectory = finite(mx) and finite(mz) and finite(cy) and cy > 0 and finite(speed) and speed > 0
+		for _, e in ipairs(foes) do
+			if not finite(e.nowX) or not finite(e.nowZ) or not finite(e.y)
+				or not finite(e.vx) or not finite(e.vz) then trajectory = false break end
+		end
+	end
+	local step = trajectory and (S.coarse and 3 or 2) or (S.coarse and 2 or 1)
+	local gravity = trajectory and tonumber(Config.WorldGravity) or nil
+	if not finite(gravity) or gravity <= 0 then gravity = 0 end
 	-- Precompute bounded motion once per scan, rather than per grid cell.
 	if adaptive then
 		for _, e in ipairs(foes) do
@@ -364,6 +382,9 @@ local function computeSpot()
 			local magnitude = math.sqrt(vx * vx + vz * vz)
 			local scale = magnitude > RUN and RUN / magnitude or 1
 			e.aimVX, e.aimVZ = vx * scale, vz * scale
+			e.aimMoving = magnitude >= 2.5
+			e.aimMotionX = e.aimMoving and vx / magnitude or 0
+			e.aimMotionZ = e.aimMoving and vz / magnitude or 0
 		end
 	end
 	local function arrival(e, px, pz, time)
@@ -376,6 +397,72 @@ local function computeSpot()
 		local momentum = reaction + math.max(0, fd - 4.5) / RUN
 		return math.min(stationary, momentum), math.min(pd, fd)
 	end
+	-- Approximate receiver clearance for a nominal straight path plus a
+	-- plausible curved-height envelope. This is NOT native ball physics.
+	-- Dive 28 / 0.34s and reaction/startup are hypothetical sensitivity
+	-- parameters from the offline lab, not verified game measurements.
+	local function trajectoryMargins(e, x, z, flight, arc, landingOnly)
+		local dx, dz = x - mx, z - mz
+		if dx <= 0.1 or flight <= 0 then return 99, 99, 99 end
+		local first = math.clamp(-mx / dx, 0, 1)
+		local stationary, runMargin, diveMargin = 99, 99, 99
+		local minH = math.max(0, e.y - 7)
+		local maxH = e.y + (e.air and 10 or 8)
+		local function sample(f)
+			if f < first or f > 1 then return end
+			local px, pz = mx + dx * f, mz + dz * f
+			local low = cy * (1 - f)
+			local highY = low + arc * 4 * f * (1 - f)
+			if f < 1 and (highY < minH or low > maxH) then return end
+			local t = f * flight
+			local reaction = math.min(REACT, t)
+			local u = math.max(0, t - REACT)
+			local rx, rz = px - e.nowX, pz - e.nowZ
+			local pd = math.sqrt(rx * rx + rz * rz)
+			local carry = (not serving and e.aimMoving) and reaction or 0
+			local fx, fz = rx - e.aimVX * carry, rz - e.aimVZ * carry
+			local closest = math.min(pd, math.sqrt(fx * fx + fz * fz))
+			stationary = math.min(stationary, pd - 4.5)
+			local ordinary = 4.5 + RUN * u
+			local dw = math.min(math.max(0, u - 0.08), 0.34)
+			local dive = 4.5 + RUN * math.max(0, u - dw) + 28 * dw / 0.34
+			-- Heading is a weak movement cue only. A stationary bump radius
+			-- remains unaffected even if the avatar faces the other way.
+			local turn = 0
+			if pd > 4.5 and closest > 4.5 then
+				local hasHeading = finite(e.hx) and finite(e.hz)
+				local headingDot = hasHeading and math.clamp((rx * e.hx + rz * e.hz) / pd, -1, 1) or 0
+				local alignment = headingDot
+				if e.aimMoving and not serving then
+					-- Actual motion is a better cue than direction of the avatar.
+					local motionDot = math.clamp((rx * e.aimMotionX + rz * e.aimMotionZ) / pd, -1, 1)
+					alignment = hasHeading and (0.75 * motionDot + 0.25 * headingDot) or motionDot
+				elseif not hasHeading then
+					alignment = 1 -- missing heading supplies no turn bonus
+				end
+				turn = math.min(0.35, 0.175 * (1 - alignment), RUN * u * 0.1)
+			end
+			runMargin = math.min(runMargin, closest - ordinary + turn)
+			diveMargin = math.min(diveMargin, closest - math.max(ordinary, dive) + turn)
+		end
+		-- Uniform samples across receiving half plus closest approach and
+		-- height-band entrance. Landing always included even with an air foe.
+		if landingOnly then
+			sample(1)
+		else
+			for k = 0, 6 do sample(first + (1 - first) * k / 6) end
+			sample((e.nowX - mx) / dx)
+			local closestF = ((e.nowX - mx) * dx + (e.nowZ - mz) * dz) / (dx * dx + dz * dz)
+			sample(closestF)
+			-- Analytic closest point on the linear receive-height interval:
+			-- catches a standing receiver between uniform sample positions.
+			local lowF = math.max(first, 1 - maxH / cy)
+			local highF = math.min(1, 1 - minH / cy)
+			if lowF <= highF then sample(math.clamp(closestF, lowF, highF)) end
+			sample(math.clamp(1 - maxH / cy, first, 1))
+		end
+		return stationary, runMargin, diveMargin
+	end
 	local n, bestI, bestScore = 0, nil, nil
 	local courtDiagonal = math.sqrt(depth * depth + (2 * hw) ^ 2)
 	-- Legal unblocked targets first. Within them, maximize the distance
@@ -385,6 +472,12 @@ local function computeSpot()
 		if not j then return true end
 		if not adaptive then return candS[i] > candS[j] end
 		if candTier[i] ~= candTier[j] then return candTier[i] > candTier[j] end
+		if trajectory and candTier[i] == 2 then
+			-- A nominal stationary bump corridor matters more than endpoint
+			-- distance; never infer inability to bump from avatar heading.
+			if candClear[i] ~= candClear[j] then return candClear[i] > candClear[j] end
+			if candRisk[i] ~= candRisk[j] then return candRisk[i] > candRisk[j] end
+		end
 		if candTier[i] == 2 and candGap[i] ~= candGap[j] then
 			return candGap[i] > candGap[j]
 		end
@@ -406,6 +499,8 @@ local function computeSpot()
 		local reach, gap, blocked, blockMargin = 99, 60, false, 99
 		local adaptiveReach, adaptiveGap, uncovered = 99, 60, 1
 		local nearestNowSq = math.huge
+		local stationaryPath, runPath, divePath = 99, 99, 99
+		local arc = trajectory and math.min(10, gravity * flight * flight / 8) or 0
 		local blockThreat, pathThreat = 0, 0
 		local occupied, occupationDistance = false, 99
 		for i = 1, #foes do
@@ -418,6 +513,15 @@ local function computeSpot()
 				-- or carry capped momentum through the initial reaction. Never
 				-- credit the same interval twice or clamp a defender into court.
 				local vx = e.aimVX
+				if trajectory then
+					-- A verified Azure bypass only suppresses the airborne
+					-- net blocker interception; always score the landing.
+					local landingOnly = azureOpenOnly and e.air and e.nowX < 8
+					local st, run, dive = trajectoryMargins(e, x, z, flight, arc, landingOnly)
+					stationaryPath = math.min(stationaryPath, st)
+					runPath = math.min(runPath, run)
+					divePath = math.min(divePath, dive)
+				end
 				nearestNowSq = math.min(nearestNowSq, (e.nowX - x)^2 + (e.nowZ - z)^2)
 				local recovery, closest = arrival(e, x, z, flight)
 				occupationDistance = math.min(occupationDistance, closest)
@@ -586,6 +690,13 @@ local function computeSpot()
 		if adaptive then
 			candTier[n] = not clears and 0 or blocked and 1 or 2
 			candGap[n] = #foes > 0 and nearestNowSq or 0
+			if trajectory then
+				local courtMargin = math.min(x, depth - x, hw - math.abs(z))
+				local netMargin = not serving and mx < -0.5 and cy * x / (x - mx) - netClear or 10
+				local safety = 1.7 * math.max(0, 2.5 - courtMargin) + 1.5 * math.max(0, 1.5 - netMargin)
+				candClear[n] = stationaryPath > 0 and 1 or 0
+				candRisk[n] = 0.45 * runPath + 0.55 * divePath - safety - 2 * blockThreat
+			end
 		end
 		if eligible(n) and better(n, bestI) then bestI, bestScore = n, score end
 	end
@@ -792,6 +903,7 @@ local function computeSpot()
 	S.lastSpot = string.format("depth %.1f, side %.1f, contact %.2fm, zone %s", bx, bz, meters, zone)
 	if adaptive and #foes > 0 and courtDiagonal > 0 then
 		S.lastSpot ..= string.format(" | nearest defender %.1f%% of court diagonal", math.sqrt(candGap[near]) / courtDiagonal * 100)
+		if trajectory then S.lastSpot ..= string.format(" | path margin %.1f (estimated)", candRisk[near]) end
 	end
 end
 
@@ -2091,7 +2203,7 @@ local function setCfg(key)
 		if cfg[key] ~= v then
 			cfg[key] = v
 			if key == "serveM1Pulse" and not v then S.stopServeM1Pulse() end
-			if key == "azureOpenOnly" or key == "edgePriority" or key == "adaptiveDefenseAim" then
+			if key == "azureOpenOnly" or key == "edgePriority" or key == "adaptiveDefenseAim" or key == "adaptiveTrajectoryAim" then
 				S.pickSpot, S.pickJump, S.scanT = nil, nil, 0
 			end
 			saveCfg()
@@ -2161,7 +2273,9 @@ local sa = atk:Section({ name = "Silent Aim", side = "left" })
 toggle(sa, "Silent Aim", "silentAim")
 toggle(sa, "Prioritize Edges & Corners", "edgePriority")
 toggle(sa, "Adaptive Defense Aim", "adaptiveDefenseAim")
-sa:Label({ name = "Adaptive Defense Aim: maximizes distance to the nearest defender anywhere in the legal court; trajectory risk breaks ties. Airborne net blockers are skipped only with Azure Open Spot Only. Requires Silent Aim." })
+sa:Label({ name = "Adaptive Defense Aim: distance to the nearest defender. Requires Silent Aim." })
+toggle(sa, "Adaptive Trajectory Aim (Experimental)", "adaptiveTrajectoryAim")
+sa:Label({ name = "Practice model: compares nominal path, standing bump, movement and hypothetical dive reach. Not calibrated to native physics. OFF restores distance mode; serves require Aim Serves Too." })
 toggle(sa, "Aim Serves Too", "aimServe")
 sa:Dropdown({ name = "Aim Style", items = { "Open Spot", "Corners & Lines" }, default = cfg.aimStyle, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
