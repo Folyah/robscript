@@ -1,4 +1,4 @@
-local VERSION = "1.6.40"
+local VERSION = "1.6.41"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -39,6 +39,141 @@ G.EzeVB = S
 local function alive() return G.EzeVB == S end
 local function conn(c) table.insert(S.conns, c) return c end
 
+-- Local visual heading only: no input, physics, prediction or camera reading.
+do
+    local markers = {}
+    local oldMatch, oldTeam, oldCharacter
+    local nextFrame = 0
+    local function destroyMarker(marker)
+        for i = #marker.objects, 1, -1 do
+            pcall(function() marker.objects[i]:Destroy() end)
+        end
+    end
+    function S.clearFacingArrows()
+        for char, marker in pairs(markers) do
+            destroyMarker(marker)
+            markers[char] = nil
+        end
+        oldMatch, oldTeam, oldCharacter = nil, nil, nil
+        nextFrame = 0
+    end
+    local function makeMarker(root)
+        local marker = {root = root, objects = {}, points = {}, beams = {}}
+        local function new(class)
+            local obj = Instance.new(class)
+            table.insert(marker.objects, obj)
+            return obj
+        end
+        local ok = pcall(function()
+            for i = 1, 4 do
+                local point = new("Attachment")
+                point.Name = "FolyahFacingPoint" .. i
+                point.Visible = false
+                point.Parent = root
+                marker.points[i] = point
+            end
+            for i, pair in ipairs({{1,2},{2,3},{2,4}}) do
+                local beam = new("Beam")
+                beam.Name = "FolyahFacingArrow" .. i
+                beam.Attachment0, beam.Attachment1 = marker.points[pair[1]], marker.points[pair[2]]
+                beam.FaceCamera = true
+                beam.Color = ColorSequence.new(Color3.fromRGB(255, 226, 35))
+                beam.Transparency = NumberSequence.new(0)
+                beam.LightEmission, beam.LightInfluence = 0.55, 0
+                beam.Width0, beam.Width1 = 0.65, 0.65
+                beam.CurveSize0, beam.CurveSize1 = 0, 0
+                beam.Segments = 1
+                beam.Enabled = false
+                beam.Parent = marker.points[1]
+                marker.beams[i] = beam
+            end
+        end)
+        if not ok then destroyMarker(marker) return nil end
+        return marker
+    end
+    local function updateMarker(marker)
+        local root = marker.root
+        local heading = root.CFrame.LookVector
+        local dir = Vector3.new(heading.X, 0, heading.Z)
+        local visible = dir.Magnitude > 0.01
+        if visible then
+            dir = dir.Unit
+            local right = Vector3.new(-dir.Z, 0, dir.X)
+            local start = root.Position + Vector3.new(0, 3.2, 0) + dir * 1.25
+            local tip = start + dir * 8
+            local base = tip - dir * 2.8
+            local points = {start, tip, base + right * 1.8, base - right * 1.8}
+            for i, point in ipairs(marker.points) do
+                point.Position = root.CFrame:PointToObjectSpace(points[i])
+            end
+        end
+        for _, beam in ipairs(marker.beams) do beam.Enabled = visible end
+    end
+    local facingConn
+    facingConn = conn(RunService.RenderStepped:Connect(function()
+        if not alive() then
+            S.clearFacingArrows()
+            facingConn:Disconnect()
+            return
+        end
+        if not S.instantDive then
+            if next(markers) then S.clearFacingArrows() end
+            return
+        end
+        local M, mine = IC.Match, LP.Character
+        local team = M and M.myTeam
+        if M ~= oldMatch or team ~= oldTeam or mine ~= oldCharacter then
+            S.clearFacingArrows()
+            oldMatch, oldTeam, oldCharacter = M, team, mine
+        end
+        local teams = M and M.teams
+        local ours = type(teams) == "table" and teams[team]
+        local theirs = type(teams) == "table" and teams[team == 1 and 2 or 1]
+        if (team ~= 1 and team ~= 2) or not mine or not mine.Parent
+            or type(ours) ~= "table" or type(ours.members) ~= "table"
+            or type(theirs) ~= "table" or type(theirs.members) ~= "table" then
+            if next(markers) then S.clearFacingArrows() end
+            return
+        end
+        local now = os.clock()
+        if now < nextFrame then return end
+        nextFrame = now + 1 / 30
+        local excluded, targets = {[mine] = true}, {}
+        for _, member in ipairs(ours.members) do
+            if type(member) == "table" and member.char then excluded[member.char] = true end
+        end
+        local count = 0
+        for _, member in ipairs(theirs.members) do
+            local char = type(member) == "table" and member.char
+            if count >= 12 then break end
+            if typeof(char) == "Instance" and char:IsA("Model") and char:IsDescendantOf(workspace)
+                and not excluded[char] and not targets[char] then
+                local root = char:FindFirstChild("HumanoidRootPart")
+                if root and root:IsA("BasePart") then
+                    targets[char] = root
+                    count = count + 1
+                end
+            end
+        end
+        for char, marker in pairs(markers) do
+            if targets[char] ~= marker.root then
+                destroyMarker(marker)
+                markers[char] = nil
+            end
+        end
+        for char, root in pairs(targets) do
+            local marker = markers[char] or makeMarker(root)
+            if marker then
+                markers[char] = marker
+                if not pcall(updateMarker, marker) then
+                    destroyMarker(marker)
+                    markers[char] = nil
+                end
+            end
+        end
+    end))
+end
+
 -- Instant Dive is initialized with the hub core, before the external UI library.
 -- This keeps the shortcut available even if the main UI fails to finish loading.
 local function updateInstantButton()
@@ -53,6 +188,7 @@ end
 local function toggleInstantDive()
     if not alive() then return end
     S.instantDive = not S.instantDive
+    if not S.instantDive then S.clearFacingArrows() end
     updateInstantButton()
 end
 
@@ -1915,6 +2051,7 @@ toggle(dsec, "Auto Dive", "autoDive")
 dsec:Slider({ name = "Dive Reach (studs)", min = 0, max = 100, default = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100), decimals = 0, Callback = setCfg("diveReach") })
 dsec:Slider({ name = "Dive Reaction (seconds)", min = 0.2, max = 1.2, default = math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2), decimals = 2, Callback = setCfg("diveLead") })
 dsec:Label({ name = "Instant Dive (Z): reacts globally and immediately to new OPPONENT SPIKES and SERVES only, not bumps or sets. Uses rally-start and trajectory signals for serves; spike filtering is unchanged. Z OFF restores normal timed dives." })
+dsec:Label({ name = "Instant Dive also shows bright arrows of opponents' avatar heading (not their aiming camera)." })
 dsec:Label({ name = "Reach sets the maximum distance; Reaction determines how early the dive starts. Too early may miss the ball." })
 toggle(dsec, "Auto Move To Ball", "autoMove")
 toggle(dsec, "Infinite Stamina", "infStamina")
@@ -1963,6 +2100,7 @@ actions:Button({ name = "Unload Script", Callback = function() S.Unload() end })
 
 function S.Unload()
 	if G.EzeVB == S then G.EzeVB = nil end
+	S.clearFacingArrows()
 	if G.EzeVBBox and G.EzeVBBox.rewrite == rewrite then G.EzeVBBox.rewrite = nil end
 	for _, c in ipairs(S.conns) do pcall(function() c:Disconnect() end) end
 	pcall(function() RunService:UnbindFromRenderStep("EzeVBMove") end)
