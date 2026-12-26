@@ -1,4 +1,4 @@
-local VERSION = "1.6.44"
+local VERSION = "1.6.45"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -314,7 +314,7 @@ local function contactY(root, o)
 	return math.max(root.Position.Y - o.Y + 4, IC.Serving and 0 or 16)
 end
 
-local candX, candZ, candS = {}, {}, {}
+local candX, candZ, candS, candGap, candTier = {}, {}, {}, {}, {}
 local function computeSpot()
 	local M, o, side, depth, hw = geo()
 	local root = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
@@ -339,7 +339,7 @@ local function computeSpot()
 	local classic = serving or cfg.aimStyle == "Corners & Lines"
 	local high = not serving and meters >= 3.6
 	-- Re-evaluate every visible defender for each landing spot.
-	-- With no defender model, fall back to edge-priority scoring.
+	-- Without a defender model, Adaptive Aim uses legal safety margins.
 	local adaptive = cfg.adaptiveDefenseAim and (not serving or cfg.aimServe)
 	if S.scanCost > 0.003 then S.coarse = true
 	elseif adaptive and S.scanCost < 0.0015 then S.coarse = false end
@@ -377,6 +377,22 @@ local function computeSpot()
 		return math.min(stationary, momentum), math.min(pd, fd)
 	end
 	local n, bestI, bestScore = 0, nil, nil
+	local courtDiagonal = math.sqrt(depth * depth + (2 * hw) ^ 2)
+	-- Legal unblocked targets first. Within them, maximize the distance
+	-- to the NEAREST currently visible opposing player. Time, path,
+	-- line and net margins from the previous model are tie-breaks only.
+	local function better(i, j)
+		if not j then return true end
+		if not adaptive then return candS[i] > candS[j] end
+		if candTier[i] ~= candTier[j] then return candTier[i] > candTier[j] end
+		if candTier[i] == 2 and candGap[i] ~= candGap[j] then
+			return candGap[i] > candGap[j]
+		end
+		return candS[i] > candS[j]
+	end
+	local function eligible(i)
+		return not adaptive or candTier[i] > 0
+	end
 	local seenCandidate = adaptive and {} or nil
 	local function evaluateSpot(x, z)
 		if seenCandidate then
@@ -389,6 +405,7 @@ local function computeSpot()
 		local flight = math.sqrt((x - mx) ^ 2 + (z - mz) ^ 2 + cy * cy) / speed
 		local reach, gap, blocked, blockMargin = 99, 60, false, 99
 		local adaptiveReach, adaptiveGap, uncovered = 99, 60, 1
+		local nearestNowSq = math.huge
 		local blockThreat, pathThreat = 0, 0
 		local occupied, occupationDistance = false, 99
 		for i = 1, #foes do
@@ -401,6 +418,7 @@ local function computeSpot()
 				-- or carry capped momentum through the initial reaction. Never
 				-- credit the same interval twice or clamp a defender into court.
 				local vx = e.aimVX
+				nearestNowSq = math.min(nearestNowSq, (e.nowX - x)^2 + (e.nowZ - z)^2)
 				local recovery, closest = arrival(e, x, z, flight)
 				occupationDistance = math.min(occupationDistance, closest)
 				if closest < 7 then occupied = true end
@@ -520,8 +538,8 @@ local function computeSpot()
 			local endAffinity = math.max(math.clamp(1 - frontDist / 3, 0, 1), math.clamp(1 - backDist / 3, 0, 1))
 			local cornerAffinity = sideAffinity * endAffinity
 			if adaptive then
-				-- Estimate how likely this shot is to avoid all defenders.
-				-- No location preference; choose the strongest safe opening.
+				-- Secondary safety score; it may break an exact distance tie
+				-- but cannot outweigh the maximin distance of a legal opening.
 				local margin = adaptiveReach - flight
 				-- Accuracy first: any legal region can win. Do not give
 				-- near-net, deep, sideline or corner shots a bonus.
@@ -565,7 +583,11 @@ local function computeSpot()
 		if not clears then score -= 100 end
 		n += 1
 		candX[n], candZ[n], candS[n] = x, z, score
-		if not bestScore or score > bestScore then bestI, bestScore = n, score end
+		if adaptive then
+			candTier[n] = not clears and 0 or blocked and 1 or 2
+			candGap[n] = #foes > 0 and nearestNowSq or 0
+		end
+		if eligible(n) and better(n, bestI) then bestI, bestScore = n, score end
 	end
 	local x = minX
 	while x <= ex + 0.001 do
@@ -578,22 +600,62 @@ local function computeSpot()
 		if x >= ex then break end
 		x = math.min(x + step, ex)
 	end
+	if adaptive and #foes > 0 and #foes <= 12 then
+		-- Include exact vertices of the clipped nearest-defender Voronoi
+		-- diagram. Grid/refinement still covers nonlinear blocker rules.
+		-- This also exposes interior gaps that are between several players.
+		local front = minX
+		if not serving and mx < -0.5 then
+			front = cy > netClear and math.max(front, -mx * netClear / (cy - netClear)) or math.huge
+		end
+		local function vertex(px, pz)
+			if px >= front - 1e-7 and px <= ex + 1e-7 and pz >= -sz - 1e-7 and pz <= sz + 1e-7 then
+				evaluateSpot(math.clamp(px, front, ex), math.clamp(pz, -sz, sz))
+			end
+		end
+		if front <= ex then
+			vertex(front, -sz) vertex(front, sz) vertex(ex, -sz) vertex(ex, sz)
+			for i = 1, #foes - 1 do
+				local a = foes[i]
+				for j = i + 1, #foes do
+					local b = foes[j]
+					local u, v = 2 * (b.nowX - a.nowX), 2 * (b.nowZ - a.nowZ)
+					local w = b.nowX^2 + b.nowZ^2 - a.nowX^2 - a.nowZ^2
+					if math.abs(v) > 1e-8 then
+						vertex(front, (w - u * front) / v)
+						vertex(ex, (w - u * ex) / v)
+					end
+					if math.abs(u) > 1e-8 then
+						vertex((w + v * sz) / u, -sz)
+						vertex((w - v * sz) / u, sz)
+					end
+					for k = j + 1, #foes do
+						local c = foes[k]
+						local p, q = 2 * (c.nowX - a.nowX), 2 * (c.nowZ - a.nowZ)
+						local r = c.nowX^2 + c.nowZ^2 - a.nowX^2 - a.nowZ^2
+						local det = u * q - v * p
+						if math.abs(det) > 1e-8 then vertex((w * q - v * r) / det, (u * r - w * p) / det) end
+					end
+				end
+			end
+		end
+	end
 	if adaptive and bestI then
 		-- Refine several distinct openings, not just a single corner from
 		-- the coarse grid. A small interior opening can beat every edge.
 		local gridCount = n
 		local seeds = {}
 		for _ = 1, 4 do
-			local seed, value = nil, -1e7
+			local seed = nil
 			for i = 1, gridCount do
-				if candS[i] > value then
+				if eligible(i) and better(i, seed) then
 					local distinct = true
 					for _, k in ipairs(seeds) do
 						if (candX[i] - candX[k]) ^ 2 + (candZ[i] - candZ[k]) ^ 2 < 16 then
 							distinct = false break
 						end
 					end
-					if distinct then seed, value = i, candS[i] end
+					if distinct then seed = i end
 				end
 			end
 			if not seed then break end
@@ -658,46 +720,35 @@ local function computeSpot()
 		-- close tie. Stop overriding manual aim if no credible target remains.
 		for _ = 1, 32 do
 			if not bestI or bestScore <= -1e7 or validProjection(bestI) then break end
-			candS[bestI] = -math.huge
+			candS[bestI], candTier[bestI] = -math.huge, 0
 			bestI, bestScore = nil, nil
 			for i = 1, n do
-				if not bestScore or candS[i] > bestScore then bestI, bestScore = i, candS[i] end
+				if eligible(i) and better(i, bestI) then bestI, bestScore = i, candS[i] end
 			end
 		end
 		if bestI and not validProjection(bestI) then
-			-- Dense refinement can consume the primary validation budget.
-			-- Try the best remaining candidate in each of nine court zones.
-			local zones = {}
+			-- Dense refinement may exhaust the first budget. Keep global
+			-- maximin order for the remaining candidates, never jump to a
+			-- lower-ranked region ahead of a higher-ranked credible point.
+			local remaining = {}
 			for i = 1, n do
-				if candS[i] > -1e7 then
-					local ix = math.clamp(math.floor((candX[i] - minX) / math.max(ex - minX, 0.001) * 3), 0, 2)
-					local iz = math.clamp(math.floor((candZ[i] + sz) / math.max(2 * sz, 0.001) * 3), 0, 2)
-					local k = ix * 3 + iz + 1
-					if not zones[k] or candS[i] > candS[zones[k]] then zones[k] = i end
-				end
+				if eligible(i) and i ~= bestI then table.insert(remaining, i) end
 			end
+			table.sort(remaining, better)
 			bestI, bestScore = nil, nil
-			for k = 1, 9 do
-				local i = zones[k]
-				if i and validProjection(i) and (not bestScore or candS[i] > bestScore) then
-					bestI, bestScore = i, candS[i]
-				end
+			for j = 1, math.min(#remaining, 64) do
+				local i = remaining[j]
+				if validProjection(i) then bestI, bestScore = i, candS[i] break end
 			end
 		end
 	end
-	if not bestI or ((cfg.edgePriority or adaptive) and bestScore <= -1e7) then S.spot = nil return end
-	local floor = bestScore - (adaptive and 8 or cfg.edgePriority and 0.25 or classic and 2.5 or 0.25)
+	if not bestI or ((cfg.edgePriority or adaptive) and bestScore <= -1e7) then S.spot, S.pitch, S.curveFrom, S.lastSpot = nil, nil, nil, "-" return end
+	local floor = bestScore - (adaptive and 0 or cfg.edgePriority and 0.25 or classic and 2.5 or 0.25)
 	local jump = S.jumpId or 0
 	if adaptive then
-		local previous, previousDist = nil, math.huge
-		if S.pickSpot and S.pickJump == jump then
-			for i = 1, n do
-				local d = (candX[i] - S.pickSpot.X) ^ 2 + (candZ[i] - S.pickSpot.Y) ^ 2
-				if d < previousDist then previous, previousDist = i, d end
-			end
-		end
-		local chosen = previous and candS[previous] >= floor and validProjection(previous) and previous or bestI
-		S.pickSpot = Vector2.new(candX[chosen], candZ[chosen])
+		-- No stale-target score tolerance; recompute the maximum gap on
+		-- every scan and at the hit. Visual smoothing remains separate.
+		S.pickSpot = Vector2.new(candX[bestI], candZ[bestI])
 		S.pickJump = jump
 	elseif S.pickJump ~= jump or not S.pickSpot then
 		local pool, fresh = {}, {}
@@ -719,10 +770,12 @@ local function computeSpot()
 		S.pickJump = jump
 	end
 	local px, pz, near, nd = S.pickSpot.X, S.pickSpot.Y, bestI, math.huge
-	for i = 1, n do
-		if candS[i] >= floor then
-			local d = (candX[i] - px) ^ 2 + (candZ[i] - pz) ^ 2
-			if d < nd and (not adaptive or validProjection(i)) then near, nd = i, d end
+	if not adaptive then
+		for i = 1, n do
+			if candS[i] >= floor then
+				local d = (candX[i] - px) ^ 2 + (candZ[i] - pz) ^ 2
+				if d < nd then near, nd = i, d end
+			end
 		end
 	end
 	local bx, bz = candX[near], candZ[near]
@@ -737,6 +790,9 @@ local function computeSpot()
 	local zone = sideEdge and (frontEdge and "front corner" or backEdge and "back corner" or "sideline")
 		or (frontEdge and "near net" or backEdge and "back line" or "open interior")
 	S.lastSpot = string.format("depth %.1f, side %.1f, contact %.2fm, zone %s", bx, bz, meters, zone)
+	if adaptive and #foes > 0 and courtDiagonal > 0 then
+		S.lastSpot ..= string.format(" | nearest defender %.1f%% of court diagonal", math.sqrt(candGap[near]) / courtDiagonal * 100)
+	end
 end
 
 local function faceDir()
@@ -810,7 +866,8 @@ conn(RunService.Heartbeat:Connect(function(dt)
 	local rate = math.max(grounded and (cfg.adaptiveDefenseAim and 0.1 or 0.25) or 0.05, S.scanCost * 20)
 	if (S.attacking or serving) and now - (S.scanT or 0) >= rate then
 		S.scanT = now
-		pcall(computeSpot)
+		local ok = pcall(computeSpot)
+		if not ok then S.spot, S.dir, S.pitch, S.curveFrom, S.lastSpot = nil, nil, nil, nil, "-" end
 		S.scanCost = S.scanCost * 0.5 + (os.clock() - now) * 0.5
 	end
 	local dir, root = faceDir()
@@ -2104,7 +2161,7 @@ local sa = atk:Section({ name = "Silent Aim", side = "left" })
 toggle(sa, "Silent Aim", "silentAim")
 toggle(sa, "Prioritize Edges & Corners", "edgePriority")
 toggle(sa, "Adaptive Defense Aim", "adaptiveDefenseAim")
-sa:Label({ name = "Adaptive Defense Aim: prioritizes the safest legal opening (front, middle or back), defender reach and interception risk. Airborne net blockers are skipped only with Azure Open Spot Only. Requires Silent Aim." })
+sa:Label({ name = "Adaptive Defense Aim: maximizes distance to the nearest defender anywhere in the legal court; trajectory risk breaks ties. Airborne net blockers are skipped only with Azure Open Spot Only. Requires Silent Aim." })
 toggle(sa, "Aim Serves Too", "aimServe")
 sa:Dropdown({ name = "Aim Style", items = { "Open Spot", "Corners & Lines" }, default = cfg.aimStyle, Callback = function(v)
 	if type(v) == "table" then v = v[1] end
