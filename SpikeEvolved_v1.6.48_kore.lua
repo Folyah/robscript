@@ -1,4 +1,4 @@
-local VERSION = "1.6.48-kore.2"
+local VERSION = "1.6.48-kore.3"
 local CFG_FILE = "vb_hub_cfg.json"
 
 local G = getgenv and getgenv() or _G
@@ -30,14 +30,14 @@ if not loaded then
 	return
 end
 
-local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, serveM1Pulse = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, thunderJumpLead = 1.06, jumpControlHold = 0.35, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, openCourtAim = true, adaptiveDefenseAim = false, adaptiveTrajectoryAim = false, smoothAimTurn = true, smoothTurnSpeed = 300, aimStyle = "Open Spot", approachSpikeMode = "Off", azureOpenOnly = false, autoReload = false, infStamina = false, snipeTech = false }
+local cfg = { silentAim = false, aimServe = true, curve = true, redirect = true, autoSpike = false, serveM1Pulse = false, minCloseness = 0.6, autoThunderTap = false, thunderTapT = 0.43, thunderJumpLead = 1.06, jumpControlHold = 0.35, azureHold = true, longReach = false, reachRange = 24, autoBump = false, autoDive = false, diveReach = 45, diveLead = 0.65, diveSpeedThreshold = 100, autoMove = false, jumpBoost = 1, instantTurn = false, autoApproach = false, setHoldKey = "Q", jumpLead = 0.62, edgePriority = true, openCourtAim = true, adaptiveDefenseAim = false, adaptiveTrajectoryAim = false, smoothAimTurn = true, smoothTurnSpeed = 300, aimStyle = "Open Spot", approachSpikeMode = "Off", azureOpenOnly = false, autoReload = false, infStamina = false, snipeTech = false, instantServeAnyTouch = false }
 pcall(function() for k, v in pairs(Http:JSONDecode(readfile(CFG_FILE))) do if cfg[k] ~= nil then cfg[k] = v end end end)
 -- Custom build: the original teleport reload fetched the upstream GitHub file and
 -- would silently replace these fixes. Keep it off even if an old config enabled it.
 cfg.autoReload = false
 local function saveCfg() pcall(function() writefile(CFG_FILE, Http:JSONEncode(cfg)) end) end
 
-local S = { conns = {}, cfg = cfg, instantDive = false, aimed = 0, autoSwings = 0, reachHits = 0, bumps = 0, dives = 0, spikeSpeed = 75, scanCost = 0, lastSpot = "-", lastLand = "-" }
+local S = { conns = {}, cfg = cfg, instantDive = false, skillSpam = false, aimed = 0, autoSwings = 0, reachHits = 0, bumps = 0, dives = 0, spikeSpeed = 75, scanCost = 0, lastSpot = "-", lastLand = "-" }
 G.EzeVB = S
 local function alive() return G.EzeVB == S end
 local function conn(c) table.insert(S.conns, c) return c end
@@ -175,13 +175,42 @@ end
 
 -- Instant Dive is initialized with the hub core, before the external UI library.
 -- This keeps the shortcut available even if the main UI fails to finish loading.
+local SKILL_SPAM_KEY = Enum.KeyCode.G
+local SKILL_SPAM_INTERVAL = 0.08
+local SKILL_SPAM_HOLD = 0.03
+local VIM
+pcall(function() VIM = game:GetService("VirtualInputManager") end)
+
+local function sendSkillKey(down)
+    if VIM then
+        local ok = pcall(function() VIM:SendKeyEvent(down, SKILL_SPAM_KEY, false, game) end)
+        if not ok then ok = pcall(function() VIM:SendKeyEvent(down, SKILL_SPAM_KEY, false) end) end
+        if ok then return end
+    end
+    if down then
+        local fn = keypress or (syn and syn.keypress)
+        if fn then pcall(fn, SKILL_SPAM_KEY) end
+    else
+        local fn = keyrelease or (syn and syn.keyrelease)
+        if fn then pcall(fn, SKILL_SPAM_KEY) end
+    end
+end
+
 local function updateInstantButton()
     local b = S.instantButton
-    if not b or not b.Parent then return end
-    b.Text = S.instantDive and "INSTANT DIVE\nZ | ON" or "INSTANT DIVE\nZ | OFF"
-    b.BackgroundColor3 = S.instantDive
-        and Color3.fromRGB(37, 143, 88)
-        or Color3.fromRGB(112, 61, 61)
+    if b and b.Parent then
+        b.Text = S.instantDive and "INSTANT DIVE\nZ | ON" or "INSTANT DIVE\nZ | OFF"
+        b.BackgroundColor3 = S.instantDive
+            and Color3.fromRGB(37, 143, 88)
+            or Color3.fromRGB(112, 61, 61)
+    end
+    local sb = S.skillButton
+    if sb and sb.Parent then
+        sb.Text = S.skillSpam and "SKILL SPAM (G)\nX | ON" or "SKILL SPAM (G)\nX | OFF"
+        sb.BackgroundColor3 = S.skillSpam
+            and Color3.fromRGB(37, 143, 88)
+            or Color3.fromRGB(112, 61, 61)
+    end
 end
 
 local function toggleInstantDive()
@@ -190,12 +219,44 @@ local function toggleInstantDive()
     updateInstantButton()
 end
 
+local function toggleSkillSpam()
+    if not alive() then return end
+    S.skillSpam = not S.skillSpam
+    if not S.skillSpam then
+        if S.skillSpamDown then
+            S.skillSpamDown = false
+            sendSkillKey(false)
+        end
+        S.nextSkillSpam, S.skillSpamReleaseAt = nil, nil
+    end
+    updateInstantButton()
+end
+
+local function makeInstantButton(parent, name, text, position, callback)
+    local button = Instance.new("TextButton")
+    button.Name = name
+    button.Size = UDim2.fromOffset(144, 52)
+    button.Position = position
+    button.Text = text
+    button.TextColor3 = Color3.new(1, 1, 1)
+    button.Font = Enum.Font.GothamBold
+    button.TextSize = 14
+    button.BorderSizePixel = 0
+    button.AutoButtonColor = true
+    button.ZIndex = 10
+    button.Parent = parent
+    Instance.new("UICorner", button).CornerRadius = UDim.new(0, 9)
+    conn(button.MouseButton1Click:Connect(callback))
+    return button
+end
+
 local function ensureInstantButton()
     if not alive() then return end
     local playerGui = LP:FindFirstChildOfClass("PlayerGui")
     if not playerGui then return end
     if S.instantGui and S.instantGui.Parent == playerGui
-        and S.instantButton and S.instantButton.Parent == S.instantGui then
+        and S.instantButton and S.instantButton.Parent == S.instantGui
+        and S.skillButton and S.skillButton.Parent == S.instantGui then
         if not S.instantGui.Enabled then S.instantGui.Enabled = true end
         updateInstantButton()
         return
@@ -213,30 +274,42 @@ local function ensureInstantButton()
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     gui.Enabled = true
 
-    local button = Instance.new("TextButton")
-    button.Name = "InstantDiveToggle"
-    button.Size = UDim2.fromOffset(144, 52)
-    button.Position = UDim2.new(0, 14, 0.52, 0)
-    button.TextColor3 = Color3.new(1, 1, 1)
-    button.Font = Enum.Font.GothamBold
-    button.TextSize = 14
-    button.BorderSizePixel = 0
-    button.AutoButtonColor = true
-    button.ZIndex = 10
-    button.Parent = gui
-    Instance.new("UICorner", button).CornerRadius = UDim.new(0, 9)
-
     S.instantGui = gui
-    S.instantButton = button
-    conn(button.MouseButton1Click:Connect(toggleInstantDive))
+    S.instantButton = makeInstantButton(gui, "InstantDiveToggle", "INSTANT DIVE\nZ | OFF", UDim2.new(0, 14, 0.52, 0), toggleInstantDive)
+    S.skillButton = makeInstantButton(gui, "SkillSpamToggle", "SKILL SPAM (G)\nX | OFF", UDim2.new(0, 14, 0.52, 60), toggleSkillSpam)
     updateInstantButton()
     gui.Parent = playerGui
 end
 
--- Bind Z independently of the visual UI: losing the GUI never loses the shortcut.
+-- Bind Z/X independently of the visual UI: losing the GUI never loses the shortcuts.
 conn(UIS.InputBegan:Connect(function(input, processed)
     if processed or UIS:GetFocusedTextBox() then return end
     if input.KeyCode == Enum.KeyCode.Z then toggleInstantDive() end
+    if input.KeyCode == Enum.KeyCode.X then toggleSkillSpam() end
+end))
+
+-- Skill spam loop: repeats the skill key (G) while X-toggled ON; X again stops it.
+conn(RunService.Heartbeat:Connect(function()
+    if not alive() then return end
+    local now = os.clock()
+    if not S.skillSpam then
+        if S.skillSpamDown then
+            S.skillSpamDown = false
+            sendSkillKey(false)
+        end
+        return
+    end
+    if S.skillSpamDown then
+        if now >= (S.skillSpamReleaseAt or 0) then
+            S.skillSpamDown = false
+            sendSkillKey(false)
+            S.nextSkillSpam = now + SKILL_SPAM_INTERVAL
+        end
+    elseif now >= (S.nextSkillSpam or 0) then
+        S.skillSpamDown = true
+        S.skillSpamReleaseAt = now + SKILL_SPAM_HOLD
+        sendSkillKey(true)
+    end
 end))
 
 local firstOK, firstErr = pcall(ensureInstantButton)
@@ -1970,6 +2043,8 @@ local function armServe(M, source, stamp)
     local a = serveState(M)
     a.armed, a.source, a.at, a.blocked = true, source, workspace:GetServerTimeNow(), stamp
     a.toss, a.hit, a.reason, a.hitActive = nil, nil, nil, nil
+    -- A new point starts here: the previous opponent-serve rally is over.
+    S.serveAnyMatch, S.serveAnyStamp = nil, nil
 end
 
 local function serveRole(M, hitter)
@@ -2047,6 +2122,8 @@ local function observeServe(M, bi)
     if role == "ours" and (not hitterDepth or math.abs(hitterDepth - from) < 12) then return false end
     -- Fresh launches from the service zone can precede the live bit.
     a.hit, a.reason, a.hitActive = stamp, "serve: " .. a.source, S.instantDive == true
+    -- Mark this point as the opponent's serve (option: any opponent touch then counts as a spike).
+    S.serveAnyMatch, S.serveAnyStamp = M, stamp
     return a.hitActive
 end
 
@@ -2121,6 +2198,20 @@ local function opponentSpikeOrServe(M, bi, previous)
         and previous.toPlay ~= M.myTeam
         and previous.touches == 2 and traj.V.Y < 0
         and (touches == 0 or touches == 3)
+end
+
+-- Optional (cfg.instantServeAnyTouch): while the current point is the
+-- opponent's serve, every new opponent touch counts as an opponent spike for
+-- the Instant Dive. Our own touches and normal rallies keep the old filtering;
+-- touches, hitType and direction are ignored only for this serve window.
+local function serveAnyTouch(M, bi)
+    if not cfg.instantServeAnyTouch then return false end
+    local a = serveState(M)
+    if not S.serveAnyMatch or S.serveAnyMatch ~= M or not S.serveAnyStamp or S.serveAnyStamp ~= a.hit then return false end
+    if IC.Serving or not bi.live then return false end
+    if type(bi.traj) ~= "table" or type(bi.traj.T) ~= "number" then return false end
+    if not instantOpponent(M, bi) then return false end
+    return true
 end
 
 -- Predicted point where the dive should meet the ball: the low descending
@@ -2240,11 +2331,16 @@ conn(RunService.Heartbeat:Connect(function()
 			-- A different flight started; drop the old pending without consuming the new one.
 			S.instantPending, pending = nil, nil
 		end
+		local anyTouch = false
 		if not pending and not (S.instantDiveDoneMatch == M and S.instantDiveDoneT == stamp)
 			and not (S.instantShotMatch == M and S.instantShotT == stamp) then
 			local attack = service or opponentSpikeOrServe(M, bi, previous)
+			if not attack and cfg.instantServeAnyTouch then
+				anyTouch = serveAnyTouch(M, bi)
+				attack = anyTouch
+			end
 			if not attack then recordServeTrace(M, bi, "not classified") return end
-			recordServeTrace(M, bi, service and "serve" or "spike/legacy")
+			recordServeTrace(M, bi, service and "serve" or anyTouch and "serve: opponent any touch -> spike" or "spike/legacy")
 			S.instantToss = nil
 			pending = { match = M, stamp = stamp, since = os.clock(), tries = 0, lastTry = 0 }
 			S.instantPending = pending
@@ -2275,7 +2371,7 @@ conn(RunService.Heartbeat:Connect(function()
 				if fired then
 					lastDive = os.clock()
 					S.instantShotMatch, S.instantShotT = M, stamp
-					recordServeTrace(M, bi, service and "serve command" or "spike/legacy command", res == nil and "called (nil)" or tostring(res))
+					recordServeTrace(M, bi, service and "serve command" or anyTouch and "serve any-touch command" or "spike/legacy command", res == nil and "called (nil)" or tostring(res))
 				elseif S.instantPending == nil then
 					S.instantShotMatch, S.instantShotT = M, stamp
 				else
@@ -2510,6 +2606,9 @@ toggle(dsec, "Auto Dive", "autoDive")
 dsec:Slider({ name = "Dive Reach (studs)", min = 0, max = 100, default = math.clamp(tonumber(cfg.diveReach) or 45, 0, 100), decimals = 0, Callback = setCfg("diveReach") })
 dsec:Slider({ name = "Dive Reaction (seconds)", min = 0.2, max = 1.2, default = math.clamp(tonumber(cfg.diveLead) or 0.65, 0.2, 1.2), decimals = 2, Callback = setCfg("diveLead") })
 dsec:Label({ name = "Instant Dive (Z): reacts globally and immediately to new OPPONENT SPIKES and SERVES only, not bumps or sets. Uses rally-start and trajectory signals for serves; spike filtering is unchanged. Z OFF restores normal timed dives." })
+toggle(dsec, "Instant Dive: Opponent Serve Any Touch", "instantServeAnyTouch")
+dsec:Label({ name = "Optional, Instant Dive (Z) ON only: during the opponent serve of the point, every new touch by the opponent counts as an opponent spike and triggers the dive. Your own touches and normal rallies are unchanged. OFF keeps normal serve and spike filtering." })
+dsec:Label({ name = "Skill Spam (X): toggles a repeating G press on and off. Press X again to stop; the button next to Instant Dive shows the state." })
 dsec:Label({ name = "Opponent heading arrows are always visible in a match (avatar heading, not aiming camera)." })
 dsec:Label({ name = "Reach sets the maximum distance; Reaction determines how early the dive starts. Too early may miss the ball." })
 toggle(dsec, "Auto Move To Ball", "autoMove")
@@ -2558,6 +2657,8 @@ actions:Button({ name = "Unload Script", Callback = function() S.Unload() end })
 
 function S.Unload()
 	S.instantPending = nil
+	S.skillSpam = false
+	if S.skillSpamDown then S.skillSpamDown = false pcall(sendSkillKey, false) end
 	if G.EzeVB == S then G.EzeVB = nil end
 	S.clearFacingArrows()
 	if G.EzeVBBox and G.EzeVBBox.rewrite == rewrite then G.EzeVBBox.rewrite = nil end
@@ -2571,7 +2672,7 @@ function S.Unload()
 	Config.StepAirFacingXZ = origStep
 	cfg.instantTurn = false
 	pcall(applyTurn)
-	pcall(function() if S.instantGui then S.instantGui:Destroy() S.instantGui = nil S.instantButton = nil end end)
+	pcall(function() if S.instantGui then S.instantGui:Destroy() S.instantGui = nil S.instantButton = nil S.skillButton = nil end end)
 	pcall(function() Library:Unload() end)
 end
 
